@@ -58,16 +58,15 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "requestCameraPermission" -> requestCameraPermission(result)
                 "requestScreenCapture" -> requestScreenCapture(result)
-                "cameraCapability" -> result.success(
-                    uvcProducer.cameraCapability(requiredString(call, "source")),
-                )
                 "start" -> result.success(
                     uvcProducer.start(
                         requiredString(call, "source"),
                         call.argument<String>("videoUri"),
-                        (call.argument<Number>("width") ?: error("Missing width")).toInt(),
-                        (call.argument<Number>("height") ?: error("Missing height")).toInt(),
-                        (call.argument<Number>("fps") ?: error("Missing fps")).toInt(),
+                    ),
+                )
+                "setRotation" -> result.success(
+                    uvcProducer.setRotation(
+                        (call.argument<Number>("rotation") ?: error("Missing rotation")).toInt(),
                     ),
                 )
                 "stop" -> result.success(uvcProducer.stop())

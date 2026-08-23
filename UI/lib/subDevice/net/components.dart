@@ -61,63 +61,301 @@ class NetMasterCard extends StatelessWidget {
   final bool enabled;
 
   /// 启停开关切换回调
-  final ValueChanged<bool> onChanged;
+  final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
     final colorScheme = Theme.of(context).colorScheme;
 
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: colorScheme.surfaceContainerLow,
+      child: SwitchListTile(
+        value: enabled,
+        onChanged: onChanged,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        secondary: Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            color: enabled
+                ? colorScheme.primaryContainer
+                : colorScheme.surfaceContainerHighest,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            Icons.lan_rounded,
+            color: enabled ? colorScheme.primary : colorScheme.onSurfaceVariant,
+          ),
+        ),
+        title: Text(
+          l10n.text('ncmNetworkAdapter'),
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+        ),
+        subtitle: Padding(
+          padding: const EdgeInsets.only(top: 3),
+          child: Text(
+            l10n.text('ncmNetworkDesc'),
+            style: TextStyle(
+              fontSize: 12.5,
+              color: colorScheme.onSurfaceVariant,
+              height: 1.25,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class NetClashCard extends StatelessWidget {
+  const NetClashCard({
+    super.key,
+    required this.enabled,
+    required this.available,
+    required this.locked,
+    required this.onChanged,
+  });
+
+  final bool enabled;
+  final bool available;
+  final bool locked;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colorScheme = Theme.of(context).colorScheme;
+    final canChange = available && !locked;
     return DeviceCard(
       child: Row(
         children: [
-          // 左侧网络图标徽标
           Container(
             width: 46,
             height: 46,
             decoration: BoxDecoration(
               color: enabled
-                  ? colorScheme.primaryContainer
+                  ? colorScheme.secondaryContainer
                   : colorScheme.surfaceContainerHighest,
               shape: BoxShape.circle,
             ),
             child: Icon(
-              Icons.lan_rounded,
+              Icons.vpn_lock_rounded,
               color: enabled
-                  ? colorScheme.primary
+                  ? colorScheme.secondary
                   : colorScheme.onSurfaceVariant,
             ),
           ),
           const SizedBox(width: 14),
-          // 中间标题与描述
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  l10n.text('ncmNetworkAdapter'),
+                  l10n.text('clashTunnel'),
                   style: const TextStyle(
-                    fontSize: 17,
+                    fontSize: 16,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  l10n.text('ncmNetworkDesc'),
+                  available
+                      ? enabled
+                            ? l10n.text('clashTunnelWarning')
+                            : l10n.text('clashTunnelDesc')
+                      : l10n.text('clashUnavailable'),
                   style: TextStyle(
                     fontSize: 12.5,
                     color: colorScheme.onSurfaceVariant,
-                    height: 1.25,
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
-          // 右侧开关
-          Switch(
-            value: enabled,
-            onChanged: onChanged,
+          Switch(value: enabled, onChanged: canChange ? onChanged : null),
+        ],
+      ),
+    );
+  }
+}
+
+class NetRuntimeStatusCard extends StatelessWidget {
+  const NetRuntimeStatusCard({
+    super.key,
+    required this.ifname,
+    required this.subnet,
+    required this.phoneIp,
+    required this.computerIp,
+    required this.dhcpEnabled,
+    required this.egress,
+    required this.clash,
+  });
+
+  final String? ifname;
+  final String? subnet;
+  final String? phoneIp;
+  final String? computerIp;
+  final bool dhcpEnabled;
+  final String? egress;
+  final bool clash;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colorScheme = Theme.of(context).colorScheme;
+    Widget row(String label, String value) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(color: colorScheme.onSurfaceVariant),
+            ),
+          ),
+          Text(
+            value,
+            style: const TextStyle(
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+    return DeviceCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            l10n.text('networkSharingActive'),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          row(l10n.text('networkInterface'), ifname ?? '—'),
+          row(l10n.text('networkSubnet'), subnet ?? '—'),
+          row(l10n.text('phoneIpAddress'), phoneIp ?? '—'),
+          row(l10n.text('computerIpAddress'), computerIp ?? '—'),
+          row(
+            l10n.text('dhcp'),
+            dhcpEnabled
+                ? l10n.text('dhcpFixedLease')
+                : l10n.text('dhcpDisabledManual'),
+          ),
+          row(
+            l10n.text('networkEgress'),
+            clash ? 'Clash / ${egress ?? 'tun'}' : (egress ?? '—'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class NetIpSettingsCard extends StatelessWidget {
+  const NetIpSettingsCard({
+    super.key,
+    required this.phoneIp,
+    required this.computerIp,
+    required this.dhcpEnabled,
+    required this.enabled,
+    required this.onToggleDhcp,
+    required this.onEditPhoneIp,
+    required this.onEditComputerIp,
+  });
+
+  final String phoneIp;
+  final String computerIp;
+  final bool dhcpEnabled;
+  final bool enabled;
+  final ValueChanged<bool>? onToggleDhcp;
+  final VoidCallback? onEditPhoneIp;
+  final VoidCallback? onEditComputerIp;
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = context.l10n;
+    final colorScheme = Theme.of(context).colorScheme;
+    Widget ipRow({
+      required String title,
+      required String value,
+      String? description,
+      required VoidCallback? onTap,
+    }) => ListTile(
+      enabled: enabled,
+      onTap: onTap,
+      title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SizedBox(height: 3),
+          Text(
+            value,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              color: colorScheme.primary,
+            ),
+          ),
+          if (description != null) ...[
+            const SizedBox(height: 2),
+            Text(
+              description,
+              style: TextStyle(
+                fontSize: 12,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+      trailing: Icon(
+        Icons.edit_outlined,
+        size: 20,
+        color: enabled ? colorScheme.onSurfaceVariant : null,
+      ),
+    );
+    return DeviceCard(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Column(
+        children: [
+          ListTile(
+            enabled: enabled,
+            title: Text(
+              l10n.text('dhcp'),
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              l10n.text(
+                dhcpEnabled ? 'dhcpFixedLeaseDesc' : 'computerStaticIpDesc',
+              ),
+              style: TextStyle(
+                fontSize: 12,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+            trailing: Switch(
+              value: dhcpEnabled,
+              onChanged: enabled ? onToggleDhcp : null,
+            ),
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          ipRow(
+            title: l10n.text('phoneIpAddress'),
+            value: phoneIp,
+            onTap: onEditPhoneIp,
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          ipRow(
+            title: l10n.text('computerIpAddress'),
+            value: computerIp,
+            description: l10n.text(
+              dhcpEnabled ? 'computerDhcpIpDesc' : 'computerStaticIpDesc',
+            ),
+            onTap: onEditComputerIp,
           ),
         ],
       ),
@@ -289,10 +527,7 @@ class NetDhcpCard extends StatelessWidget {
             ),
             title: Text(
               l10n.text('dhcp'),
-              style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-              ),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
             ),
             subtitle: Text(
               l10n.text('dhcpSummary'),
@@ -301,10 +536,7 @@ class NetDhcpCard extends StatelessWidget {
                 color: colorScheme.onSurfaceVariant,
               ),
             ),
-            trailing: Switch(
-              value: dhcpEnabled,
-              onChanged: onToggleDhcp,
-            ),
+            trailing: Switch(value: dhcpEnabled, onChanged: onToggleDhcp),
           ),
           Divider(
             height: 1,
@@ -469,10 +701,7 @@ class NetTrafficProxyCard extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           // 右侧开关
-          Switch(
-            value: enabled,
-            onChanged: onChanged,
-          ),
+          Switch(value: enabled, onChanged: onChanged),
         ],
       ),
     );
@@ -588,10 +817,7 @@ class _IpEditDialogState extends State<IpEditDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: Text(l10n.text('cancel')),
         ),
-        FilledButton(
-          onPressed: _handleSubmit,
-          child: Text(l10n.text('save')),
-        ),
+        FilledButton(onPressed: _handleSubmit, child: Text(l10n.text('save'))),
       ],
     );
   }
@@ -698,10 +924,7 @@ class _MacEditDialogState extends State<MacEditDialog> {
           onPressed: () => Navigator.of(context).pop(),
           child: Text(l10n.text('cancel')),
         ),
-        FilledButton(
-          onPressed: _handleSubmit,
-          child: Text(l10n.text('save')),
-        ),
+        FilledButton(onPressed: _handleSubmit, child: Text(l10n.text('save'))),
       ],
     );
   }

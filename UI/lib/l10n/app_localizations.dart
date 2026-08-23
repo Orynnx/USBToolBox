@@ -23,9 +23,13 @@ class AppLocalizations {
   String text(String key) {
     final lang = _values[locale.languageCode] ?? _values['zh']!;
     if (lang.containsKey(key)) return lang[key]!;
-    final lowerKey = key.isNotEmpty ? key[0].toLowerCase() + key.substring(1) : key;
+    final lowerKey = key.isNotEmpty
+        ? key[0].toLowerCase() + key.substring(1)
+        : key;
     if (lang.containsKey(lowerKey)) return lang[lowerKey]!;
-    final upperKey = key.isNotEmpty ? key[0].toUpperCase() + key.substring(1) : key;
+    final upperKey = key.isNotEmpty
+        ? key[0].toUpperCase() + key.substring(1)
+        : key;
     if (lang.containsKey(upperKey)) return lang[upperKey]!;
     final zh = _values['zh']!;
     return zh[key] ?? zh[lowerKey] ?? zh[upperKey] ?? key;
@@ -168,7 +172,8 @@ const _values = <String, Map<String, String>>{
     'aboutSettingsDesc': 'HyperUSB 版本信息与架构说明',
     'buildVersion': '版本 1.0.0 (Build 2026.08)',
     'projectIntro': '项目简介',
-    'projectIntroDesc': 'HyperUSB 是一款针对 Android 与 Linux 平台的 USB 外设模拟与控制器。借助内核 ConfigFS / FunctionFS 架构，支持将移动设备模拟为虚拟磁盘、HID 键盘鼠标、虚拟网卡、UVC 摄像头与虚拟串口。',
+    'projectIntroDesc':
+        'HyperUSB 是一款针对 Android 与 Linux 平台的 USB 外设模拟与控制器。借助内核 ConfigFS / FunctionFS 架构，支持将移动设备模拟为虚拟磁盘、HID 键盘鼠标、虚拟网卡、UVC 摄像头与虚拟串口。',
     'technicalArchitecture': '技术架构',
     'frontendUi': '前端 UI 界面',
     'coreEngine': '核心引擎 Core',
@@ -323,7 +328,8 @@ const _values = <String, Map<String, String>>{
     'serialSwitchFailed': '切换串口工作模式失败',
     'serialSendFailed': '发送串口数据失败',
     'serialShellWarningTitle': '高特权 Root Shell 风险警示',
-    'serialShellWarningBody': '当前串口已直接向 USB 主机暴露 Android Root 终端，主机可通过串口获得完整的系统最高控制权限。请确保仅在受信任的主机连接环境中使用。',
+    'serialShellWarningBody':
+        '当前串口已直接向 USB 主机暴露 Android Root 终端，主机可通过串口获得完整的系统最高控制权限。请确保仅在受信任的主机连接环境中使用。',
 
     // -------------------------------------------------------------
     // UVC 摄像头服务 (Webcam)
@@ -332,6 +338,8 @@ const _values = <String, Map<String, String>>{
     'videoReady': '视频流已就绪',
     'viewfinder': '实时取景',
     'videoSource': '视频源',
+    'selectVideoSource': '选择视频源',
+    'select': '选择',
     'back': '后置',
     'front': '前置',
     'screen': '屏幕',
@@ -366,13 +374,13 @@ const _values = <String, Map<String, String>>{
     'networkActive': 'RNDIS / CDC-ECM 已启用',
     'networkMode': '网络模式',
     'ncmNetworkAdapter': 'NCM 虚拟网卡',
-    'ncmNetworkDesc': '为计算机和 Windows 设备构建 USB 网络通道',
+    'ncmNetworkDesc': '为计算机提供 DHCP 与网络共享的 USB 网络通道',
     'networkSettings': '网卡设置',
-    'androidMacAddress': 'Android 侧 MAC 地址',
-    'usbMacAddress': 'USB 侧 MAC 地址',
+    'androidMacAddress': '手机端 MAC 地址',
+    'usbMacAddress': '电脑端 MAC 地址',
     'refreshMac': '刷新 MAC 地址',
     'dhcp': 'DHCP',
-    'dhcpSummary': '自动为主机分配 IP 地址',
+    'dhcpSummary': '按电脑端 MAC 地址固定分配 IP 地址',
     'accessDeviceFromAndroid': '从 Android 访问设备',
     'accessAndroidFromDevice': '从设备访问 Android',
     'editIp': '编辑 IP',
@@ -392,6 +400,26 @@ const _values = <String, Map<String, String>>{
     'dnsSummary': '使用 Android 上游网络',
     'hostConnection': '主机连接',
     'noHost': '未连接 USB 主机',
+    'clashTunnel': '使用 Clash 隧道',
+    'clashTunnelDesc': '将 Windows 的 TCP、UDP 与 DNS 流量透明路由到 Clash',
+    'clashTunnelWarning': '关闭 Clash 后，设备可能无法联网。请先关闭 NCM，或重新启用 Clash。',
+    'clashUnavailable': '未检测到正在运行的 Clash VPN',
+    'networkSharingActive': '网络共享已启用',
+    'networkInterface': 'NCM 接口',
+    'networkSubnet': '主机网段',
+    'networkGateway': '手机端 IP',
+    'networkEgress': '网络出口',
+    'ncmGatewayIp': '手机端 IP',
+    'dhcpLeaseStart': 'DHCP 地址池起始地址',
+    'dhcpLeaseEnd': 'DHCP 地址池结束地址',
+    'ipAddressSettings': 'IP 地址设置',
+    'phoneIpAddress': '手机端 IP',
+    'computerIpAddress': '电脑端 IP',
+    'dhcpFixedLease': '固定分配',
+    'dhcpDisabledManual': '已关闭（电脑端手动配置）',
+    'dhcpFixedLeaseDesc': '按电脑端 MAC 地址固定分配电脑端 IP',
+    'computerDhcpIpDesc': 'DHCP 将为这台电脑固定分配此地址',
+    'computerStaticIpDesc': '请在电脑的 NCM 网卡中手动设置此地址',
   },
   'en': {
     // -------------------------------------------------------------
@@ -456,11 +484,13 @@ const _values = <String, Map<String, String>>{
     'lightMode': 'Light',
     'darkMode': 'Dark',
     'colorSchemeTitle': 'Color Scheme',
-    'colorSchemeDesc': 'Choose a primary seed color to dynamically generate Material 3 palette',
+    'colorSchemeDesc':
+        'Choose a primary seed color to dynamically generate Material 3 palette',
     'dynamicColor': 'Dynamic Color (Material You)',
     'dynamicColorDesc': 'Extract Material 3 palette from system wallpaper',
     'predictiveBack': 'Predictive Back Gesture',
-    'predictiveBackDesc': 'Live preview and scale transition when navigating back (Experimental)',
+    'predictiveBackDesc':
+        'Live preview and scale transition when navigating back (Experimental)',
     'disableAnimations': 'Remove All Animations',
     'disableAnimationsDesc': 'Disable page transitions and UI motion effects',
     'features': 'Animations',
@@ -509,7 +539,8 @@ const _values = <String, Map<String, String>>{
     'aboutSettingsDesc': 'HyperUSB version info and architecture',
     'buildVersion': 'Version 1.0.0 (Build 2026.08)',
     'projectIntro': 'Project Introduction',
-    'projectIntroDesc': 'HyperUSB is a USB gadget emulator and controller for Android and Linux. Utilizing kernel ConfigFS / FunctionFS architecture, it supports emulating mobile devices as virtual disks, HID keyboard/mouse, virtual network adapter, UVC camera, and virtual serial port.',
+    'projectIntroDesc':
+        'HyperUSB is a USB gadget emulator and controller for Android and Linux. Utilizing kernel ConfigFS / FunctionFS architecture, it supports emulating mobile devices as virtual disks, HID keyboard/mouse, virtual network adapter, UVC camera, and virtual serial port.',
     'technicalArchitecture': 'Technical Architecture',
     'frontendUi': 'Frontend UI',
     'coreEngine': 'Core Engine',
@@ -523,7 +554,8 @@ const _values = <String, Map<String, String>>{
     'thankYouTitle': 'Acknowledgements & Feedback',
     'thankYouMsg1': 'Thank you for using HyperUSB!',
     'thankYouMsg2': 'Hope this software helps you out!',
-    'thankYouMsg3': 'If you have any questions or suggestions, feel free to contact me via:',
+    'thankYouMsg3':
+        'If you have any questions or suggestions, feel free to contact me via:',
     'copiedToClipboard': 'Copied to clipboard',
 
     // -------------------------------------------------------------
@@ -551,9 +583,11 @@ const _values = <String, Map<String, String>>{
     'filterReadOnly': 'Read-Only',
     'readWrite': 'Read / Write',
     'enableFua': 'Enable FUA (Force Unit Access)',
-    'enableFuaDesc': 'Force writes directly to storage media, bypassing write cache',
+    'enableFuaDesc':
+        'Force writes directly to storage media, bypassing write cache',
     'removableMedia': 'Removable Media',
-    'removableMediaDesc': 'Report drive as hot-pluggable removable storage to host',
+    'removableMediaDesc':
+        'Report drive as hot-pluggable removable storage to host',
     'addDisk': 'Add New Storage Device',
     'addNewStorageDevice': 'Add New Storage Device',
     'noDisksMounted': 'No devices currently mounted',
@@ -581,19 +615,23 @@ const _values = <String, Map<String, String>>{
     'diskTypeUsb': 'USB Drive',
     'diskTypeCdrom': 'DVD / ISO',
     'rawImageTitle': 'RAW Sparse Image',
-    'rawImageDescription': 'Created as a sparse file, only consuming physical storage when written',
+    'rawImageDescription':
+        'Created as a sparse file, only consuming physical storage when written',
     'selectDestinationFolder': 'Please select a valid destination folder',
     'deleteConfirmTitle': 'Delete Storage Device',
     'deleteConfigDescription': 'Delete the disk configuration for “%s”.',
     'DeleteConfigDescription': 'Are you sure you want to remove device "%s"?',
     'deleteConfirmDescription': 'Are you sure you want to remove device "%s"?',
     'deleteImageFile': 'Also delete image file from storage',
-    'deleteImageFileDescription': 'Permanently delete the backing image from device storage',
+    'deleteImageFileDescription':
+        'Permanently delete the backing image from device storage',
     'invalidImportDestination': 'Invalid import destination path',
-    'selectInternalStorageDirectory': 'Please select a location in internal storage (/storage/emulated/0)',
+    'selectInternalStorageDirectory':
+        'Please select a location in internal storage (/storage/emulated/0)',
     'missingFilePermission': 'Missing file access permission',
     'copyRequiredTitle': 'Copy Image Required',
-    'copyRequiredBody': 'This source cannot be used directly as a USB disk. Copy it to internal storage?',
+    'copyRequiredBody':
+        'This source cannot be used directly as a USB disk. Copy it to internal storage?',
     'selectAndCopy': 'Choose Location and Copy',
     'copyingImage': 'Copying Image',
     'preparingCopy': 'Preparing copy…',
@@ -608,7 +646,8 @@ const _values = <String, Map<String, String>>{
     'reasonInternalError': 'HyperUSB internal error',
     'nameCannotBeEmpty': 'Name cannot be empty',
     'pathCannotBeEmpty': 'Path cannot be empty',
-    'fileNotSupported': 'Unsupported file format (only .img / .iso / .bin / .raw supported)',
+    'fileNotSupported':
+        'Unsupported file format (only .img / .iso / .bin / .raw supported)',
     'pathNotExist': 'File path does not exist',
     'errorReason': 'Failure Reason',
     'importFailed': 'Failed to import image: %s',
@@ -627,11 +666,14 @@ const _values = <String, Map<String, String>>{
     'keyboardStatusSending': 'Sending keystroke sequence to host',
     'keyboardStatusReady': 'HID Keyboard Ready',
     'keyboardStatusStopped': 'HID Keyboard Disabled',
-    'keyboardStatusReadySub': 'USB HID interface active · Ready to send keystrokes to host',
-    'keyboardStatusStoppedSub': 'Enable service to emulate a standard USB keyboard for text and shortcuts',
+    'keyboardStatusReadySub':
+        'USB HID interface active · Ready to send keystrokes to host',
+    'keyboardStatusStoppedSub':
+        'Enable service to emulate a standard USB keyboard for text and shortcuts',
     'keyboardInputLabel': 'Keyboard Text Input',
     'keyboardClear': 'Clear',
-    'keyboardInputPlaceholder': 'Type text or script commands to type directly into host...',
+    'keyboardInputPlaceholder':
+        'Type text or script commands to type directly into host...',
     'keyboardQuickCommandsLabel': 'Quick Key Sequences',
     'keyboardSendingProgress': 'Sending Progress',
     'keyboardBtnCancelSend': 'Cancel Sending',
@@ -639,12 +681,14 @@ const _values = <String, Map<String, String>>{
     'keyboardIntervalLabel': 'Keystroke Interval',
     'keyboardIntervalSub': 'Delay between consecutive keystrokes',
     'keyboardLandscapeTitle': '87-Key Standard Keyboard',
-    'keyboardLandscapeSub': 'Supports key combinations and direct function key input',
+    'keyboardLandscapeSub':
+        'Supports key combinations and direct function key input',
     'keyboardFullscreenAction': 'Full Virtual Keyboard',
     'keyboardSectionSendTitle': 'Text & Command Dispatch',
     'keyboardSectionIntervalTitle': 'Typing Speed Configuration',
     'keyboardSection87Title': 'Virtual Keyboard Layout',
-    'keyboard87Desc': 'Tap the button to open full keyboard and send system hotkeys like Ctrl+C, Win+R, Alt+Tab to host',
+    'keyboard87Desc':
+        'Tap the button to open full keyboard and send system hotkeys like Ctrl+C, Win+R, Alt+Tab to host',
 
     // -------------------------------------------------------------
     // Virtual Serial Port Service
@@ -664,7 +708,8 @@ const _values = <String, Map<String, String>>{
     'serialSwitchFailed': 'Failed to switch serial mode',
     'serialSendFailed': 'Failed to send serial data',
     'serialShellWarningTitle': 'Privileged Root Shell Warning',
-    'serialShellWarningBody': 'Android root shell is exposed to USB host over serial, granting full system control to the connected computer. Use only in trusted environments.',
+    'serialShellWarningBody':
+        'Android root shell is exposed to USB host over serial, granting full system control to the connected computer. Use only in trusted environments.',
 
     // -------------------------------------------------------------
     // UVC Camera Service (Webcam)
@@ -673,6 +718,8 @@ const _values = <String, Map<String, String>>{
     'videoReady': 'Video stream ready',
     'viewfinder': 'LIVE VIEWFINDER',
     'videoSource': 'VIDEO SOURCE',
+    'selectVideoSource': 'Select video source',
+    'select': 'Select',
     'back': 'Back',
     'front': 'Front',
     'screen': 'Screen',
@@ -689,8 +736,10 @@ const _values = <String, Map<String, String>>{
     'videoFileDescription': 'Loop local MP4 video into UVC camera stream',
     'realtimeStatus': 'Real-time Stream Status',
     'mp4FileRequired': 'Only MP4 video files are supported',
-    'cameraPermissionDenied': 'Camera permission denied, unable to start webcam',
-    'screenPermissionDenied': 'Screen capture permission denied, unable to stream screen',
+    'cameraPermissionDenied':
+        'Camera permission denied, unable to start webcam',
+    'screenPermissionDenied':
+        'Screen capture permission denied, unable to stream screen',
     'videoFileRequired': 'Please select a video file to stream first',
     'uvcCapabilityDesc': 'Enable USB webcam capability support',
     'enableStreaming': 'Enable Streaming',
@@ -707,13 +756,14 @@ const _values = <String, Map<String, String>>{
     'networkActive': 'RNDIS / CDC-ECM active',
     'networkMode': 'NETWORK MODE',
     'ncmNetworkAdapter': 'NCM Virtual Network Adapter',
-    'ncmNetworkDesc': 'Build USB network channel for computers and Windows devices',
+    'ncmNetworkDesc':
+        'Provide a USB network channel with DHCP and Internet sharing',
     'networkSettings': 'Network Adapter Settings',
-    'androidMacAddress': 'Android Side MAC Address',
-    'usbMacAddress': 'USB Side MAC Address',
+    'androidMacAddress': 'Phone-side MAC Address',
+    'usbMacAddress': 'Computer-side MAC Address',
     'refreshMac': 'Refresh MAC Address',
     'dhcp': 'DHCP',
-    'dhcpSummary': 'Automatically assign host IP address',
+    'dhcpSummary': 'Assign a fixed IP address by computer-side MAC address',
     'accessDeviceFromAndroid': 'From Android to Device',
     'accessAndroidFromDevice': 'From Device to Android',
     'editIp': 'Edit IP',
@@ -725,7 +775,8 @@ const _values = <String, Map<String, String>>{
     'editMacTitle': 'Edit MAC Address',
     'macAddress': 'MAC Address',
     'macAddressHint': 'e.g. 02:42:AC:11:00:02',
-    'invalidMacAddress': 'Please enter a valid MAC address (e.g. 02:42:AC:11:00:02)',
+    'invalidMacAddress':
+        'Please enter a valid MAC address (e.g. 02:42:AC:11:00:02)',
     'trafficProxy': 'Traffic Proxy',
     'trafficProxyDesc': 'Route traffic through Android system proxy',
     'hostAddress': 'Host address',
@@ -733,5 +784,29 @@ const _values = <String, Map<String, String>>{
     'dnsSummary': 'Use Android upstream network',
     'hostConnection': 'HOST CONNECTION',
     'noHost': 'No USB host connected',
+    'clashTunnel': 'Use Clash tunnel',
+    'clashTunnelDesc':
+        'Route Windows TCP, UDP and DNS traffic transparently through Clash',
+    'clashTunnelWarning':
+        'If Clash is stopped, the connected device may lose Internet access. Turn off NCM first or restart Clash.',
+    'clashUnavailable': 'No running Clash VPN was detected',
+    'networkSharingActive': 'Internet sharing is active',
+    'networkInterface': 'NCM interface',
+    'networkSubnet': 'Host subnet',
+    'networkGateway': 'Phone-side IP',
+    'networkEgress': 'Network egress',
+    'ncmGatewayIp': 'Phone-side IP',
+    'dhcpLeaseStart': 'DHCP pool start',
+    'dhcpLeaseEnd': 'DHCP pool end',
+    'ipAddressSettings': 'IP Address Settings',
+    'phoneIpAddress': 'Phone-side IP',
+    'computerIpAddress': 'Computer-side IP',
+    'dhcpFixedLease': 'Fixed assignment',
+    'dhcpDisabledManual': 'Off (configure computer manually)',
+    'dhcpFixedLeaseDesc': 'Assign the computer-side IP by its NCM MAC address',
+    'computerDhcpIpDesc':
+        'DHCP will always assign this address to this computer',
+    'computerStaticIpDesc':
+        'Set this address manually on the computer NCM adapter',
   },
 };

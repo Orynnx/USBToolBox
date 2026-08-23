@@ -20,12 +20,7 @@ import '../theme/app_theme.dart';
 ///
 /// 汇总展示 HyperUSB 总控制器运行状态、5 种虚拟子设备（磁盘、HID 键盘、虚拟网卡、UVC 摄像头、虚拟串口）的快速入口及运行环境信息。
 class MainScreen extends StatefulWidget {
-  const MainScreen({
-    super.key,
-    this.client,
-    this.session,
-    this.disks,
-  });
+  const MainScreen({super.key, this.client, this.session, this.disks});
 
   final CoreClient? client;
   final UsbSessionService? session;
@@ -80,6 +75,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   Future<void> _refreshStatus() async {
     try {
       final status = await _client.getStatus();
+      final network = await _client.getNetworkStatus();
       if (!mounted) return;
       setState(() {
         _coreConnected = true;
@@ -88,7 +84,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         _enabled['hid'] = status.active && status.keyboard;
         _enabled['serial'] = status.active && status.serial;
         _enabled['cam'] = status.active && status.uvc;
-        _enabled['net'] = false;
+        _enabled['net'] = network.enabled;
       });
     } catch (_) {
       if (!mounted) return;
@@ -290,7 +286,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     // 底层 Core 原生库集成状态
                     _InfoLine(
                       l.text('coreIntegration'),
-                      _coreConnected ? l.text('connected') : l.text('notConnected'),
+                      _coreConnected
+                          ? l.text('connected')
+                          : l.text('notConnected'),
                     ),
                   ],
                 ),

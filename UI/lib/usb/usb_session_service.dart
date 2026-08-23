@@ -4,6 +4,7 @@ import '../core/core_client.dart';
 import '../core/core_deployment_service.dart';
 import '../core/root_shell_service.dart';
 import '../storage/models/virtual_disk.dart';
+import '../ncm/models/ncm_configuration.dart';
 import '../uvc/models/uvc_configuration.dart';
 
 class UsbSessionService {
@@ -41,6 +42,8 @@ class UsbSessionService {
     List<VirtualDisk> allDisks, {
     bool? serialEnabled,
     bool? keyboardEnabled,
+    bool? ncmEnabled,
+    NcmConfiguration? ncm,
     bool? uvcEnabled,
     UvcConfiguration? uvc,
   }) => _serial(() async {
@@ -112,6 +115,16 @@ class UsbSessionService {
       keyboardSection['boot'] = keyboardEnabledValue;
     }
     config['keyboard'] = keyboardSection;
+
+    if (ncm != null) {
+      config['ncm'] = ncm.toJson();
+    } else if (ncmEnabled == false) {
+      final ncmSection = _section(config, 'ncm');
+      ncmSection['enabled'] = false;
+      config['ncm'] = ncmSection;
+    } else if (!config.containsKey('ncm')) {
+      config['ncm'] = {'enabled': false};
+    }
 
     if (uvcEnabled == false) {
       final uvcSection = _section(config, 'uvc');

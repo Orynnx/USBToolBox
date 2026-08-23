@@ -45,108 +45,97 @@ void main() {
     expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
   });
 
-  testWidgets('net screen displays NCM adapter, MAC cards, DHCP and proxy toggles', (
-    tester,
-  ) async {
-    await tester.pumpWidget(const HyperUsbApp());
-    final netEntry = find.text('虚拟网卡');
-    await tester.ensureVisible(netEntry);
-    await tester.tap(netEntry);
-    await tester.pumpAndSettle();
+  testWidgets(
+    'net screen displays real NCM controls and Clash tunnel selection',
+    (tester) async {
+      await tester.pumpWidget(const HyperUsbApp());
+      final netEntry = find.text('虚拟网卡');
+      await tester.ensureVisible(netEntry);
+      await tester.tap(netEntry);
+      await tester.pumpAndSettle();
 
-    expect(find.text('虚拟网卡'), findsWidgets);
-    expect(find.text('NCM 虚拟网卡'), findsOneWidget);
-    expect(find.text('为计算机和 Windows 设备构建 USB 网络通道'), findsOneWidget);
-    expect(find.text('网卡设置'), findsOneWidget);
-    expect(find.text('Android 侧 MAC 地址'), findsOneWidget);
-    expect(find.text('USB 侧 MAC 地址'), findsOneWidget);
-    expect(find.text('DHCP'), findsOneWidget);
-    expect(find.text('从 Android 访问设备'), findsOneWidget);
-    expect(find.text('从设备访问 Android'), findsOneWidget);
-    expect(find.text('流量代理'), findsOneWidget);
-    expect(find.text('也一并使用安卓的代理'), findsOneWidget);
+      expect(find.text('虚拟网卡'), findsWidgets);
+      expect(find.text('NCM 虚拟网卡'), findsOneWidget);
+      expect(find.text('为计算机提供 DHCP 与网络共享的 USB 网络通道'), findsOneWidget);
+      expect(find.text('网卡设置'), findsOneWidget);
+      expect(find.text('手机端 MAC 地址'), findsOneWidget);
+      expect(find.text('电脑端 MAC 地址'), findsOneWidget);
+      expect(find.text('使用 Clash 隧道'), findsOneWidget);
+      expect(find.text('DHCP'), findsOneWidget);
+      expect(find.text('手机端 IP'), findsOneWidget);
+      expect(find.text('电脑端 IP'), findsOneWidget);
+      expect(find.text('流量代理'), findsNothing);
 
-    // Click Android MAC tile to open edit dialog
-    await tester.tap(find.text('Android 侧 MAC 地址'));
-    await tester.pumpAndSettle();
-    expect(find.text('编辑 MAC 地址 (Android 侧 MAC 地址)'), findsOneWidget);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
+      // Click the phone-side MAC tile to open the edit dialog.
+      await tester.tap(find.text('手机端 MAC 地址'));
+      await tester.pumpAndSettle();
+      expect(find.text('编辑 MAC 地址 (手机端 MAC 地址)'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+    },
+  );
 
-    // Default DHCP is on -> edit buttons are hidden
-    expect(find.byKey(const ValueKey('editDeviceIp')), findsNothing);
-    expect(find.byKey(const ValueKey('editAndroidIp')), findsNothing);
+  testWidgets(
+    'cam screen only starts source selection after the master switch is enabled',
+    (tester) async {
+      await tester.pumpWidget(const HyperUsbApp());
+      final camEntry = find.text('虚拟摄像头');
+      await tester.ensureVisible(camEntry);
+      await tester.tap(camEntry);
+      await tester.pumpAndSettle();
 
-    // Toggle DHCP off
-    final dhcpSwitch = find.descendant(
-      of: find.widgetWithText(ListTile, 'DHCP'),
-      matching: find.byType(Switch),
-    );
-    await tester.tap(dhcpSwitch);
-    await tester.pumpAndSettle();
+      expect(find.text('USB 摄像头'), findsWidgets);
+      expect(find.text('启用USB摄像头能力支持'), findsOneWidget);
+      expect(find.byType(Switch), findsOneWidget);
+      expect(find.text('后置'), findsNothing);
 
-    // Now edit buttons are visible
-    expect(find.byKey(const ValueKey('editDeviceIp')), findsOneWidget);
-    expect(find.byKey(const ValueKey('editAndroidIp')), findsOneWidget);
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
 
-    // Click edit IP button to verify dialog title is "编辑 IP"
-    await tester.tap(find.byKey(const ValueKey('editDeviceIp')));
-    await tester.pumpAndSettle();
-    expect(find.text('编辑 IP'), findsOneWidget);
-    await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
-  });
+      expect(find.text('选择视频源'), findsOneWidget);
+      await tester.tap(find.text('选择'));
+      await tester.pumpAndSettle();
+      expect(find.text('后置'), findsOneWidget);
+      expect(find.text('前置'), findsOneWidget);
+      expect(find.text('屏幕'), findsOneWidget);
+      expect(find.text('视频文件'), findsOneWidget);
+      expect(find.text('启用传输'), findsNothing);
+    },
+  );
 
-  testWidgets('cam screen displays capability switch, source selector, and stream switch', (
-    tester,
-  ) async {
-    await tester.pumpWidget(const HyperUsbApp());
-    final camEntry = find.text('虚拟摄像头');
-    await tester.ensureVisible(camEntry);
-    await tester.tap(camEntry);
-    await tester.pumpAndSettle();
+  testWidgets(
+    'about screen displays developer info, 5-tap easter egg, version card, and contact channels',
+    (tester) async {
+      await tester.pumpWidget(const HyperUsbApp());
+      // Navigate to Settings bottom nav tab
+      final settingsNav = find.text('设置');
+      await tester.tap(settingsNav);
+      await tester.pumpAndSettle();
 
-    expect(find.text('USB 摄像头'), findsWidgets);
-    expect(find.text('启用USB摄像头能力支持'), findsOneWidget);
-    expect(find.text('后置'), findsOneWidget);
-    expect(find.text('前置'), findsOneWidget);
-    expect(find.text('屏幕'), findsOneWidget);
-    expect(find.text('视频文件'), findsOneWidget);
-    expect(find.text('启用传输'), findsOneWidget);
-  });
+      // Tap 关于
+      final aboutTile = find.text('关于');
+      await tester.tap(aboutTile);
+      await tester.pumpAndSettle();
 
-  testWidgets('about screen displays developer info, 5-tap easter egg, version card, and contact channels', (
-    tester,
-  ) async {
-    await tester.pumpWidget(const HyperUsbApp());
-    // Navigate to Settings bottom nav tab
-    final settingsNav = find.text('设置');
-    await tester.tap(settingsNav);
-    await tester.pumpAndSettle();
+      expect(find.text('Orynnx'), findsOneWidget);
+      expect(find.text('凛野想要，凛野得到！'), findsOneWidget);
+      expect(find.text('版本信息'), findsOneWidget);
+      expect(find.text('当前版本'), findsOneWidget);
+      expect(find.text('1.0.0+1'), findsOneWidget);
+      expect(find.text('感谢你使用我开发的HyperUSB！'), findsOneWidget);
+      expect(find.text('GitHub'), findsOneWidget);
+      expect(find.text('Email'), findsOneWidget);
+      expect(find.text('QQ'), findsOneWidget);
 
-    // Tap 关于
-    final aboutTile = find.text('关于');
-    await tester.tap(aboutTile);
-    await tester.pumpAndSettle();
+      // Tap developer card 5 times to trigger easter egg
+      final devCard = find.text('Orynnx');
+      for (int i = 0; i < 5; i++) {
+        await tester.tap(devCard);
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.pumpAndSettle();
 
-    expect(find.text('Orynnx'), findsOneWidget);
-    expect(find.text('凛野想要，凛野得到！'), findsOneWidget);
-    expect(find.text('版本信息'), findsOneWidget);
-    expect(find.text('当前版本'), findsOneWidget);
-    expect(find.text('1.0.0+1'), findsOneWidget);
-    expect(find.text('感谢你使用我开发的HyperUSB！'), findsOneWidget);
-    expect(find.text('GitHub'), findsOneWidget);
-    expect(find.text('Email'), findsOneWidget);
-    expect(find.text('QQ'), findsOneWidget);
-
-    // Tap developer card 5 times to trigger easter egg
-    final devCard = find.text('Orynnx');
-    for (int i = 0; i < 5; i++) {
-      await tester.tap(devCard);
-      await tester.pump(const Duration(milliseconds: 100));
-    }
-    await tester.pumpAndSettle();
-
-    expect(find.text('补药点了！！！'), findsOneWidget);
-  });
+      expect(find.text('补药点了！！！'), findsOneWidget);
+    },
+  );
 }

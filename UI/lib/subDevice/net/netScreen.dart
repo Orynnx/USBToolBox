@@ -1,118 +1,209 @@
 // ignore_for_file: file_names
 
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../l10n/app_localizations.dart';
+import '../../ncm/services/ncm_service.dart';
+import '../../ncm/models/ncm_configuration.dart';
 import '../devicePage.dart';
 import 'components.dart';
 
-/// 虚拟网卡配置与状态控制页面 (NCM 网络通道)
+/// NCM USB Ethernet and its privileged DHCP/tunnel lifecycle.
 class NetScreen extends StatefulWidget {
-  const NetScreen({super.key});
+  const NetScreen({super.key, this.service});
+
+  final NcmService? service;
 
   @override
   State<NetScreen> createState() => _NetScreenState();
 }
 
 class _NetScreenState extends State<NetScreen> {
-  /// NCM 虚拟网卡总开关状态
-  bool _ncmEnabled = false;
-
-  /// Android 侧 MAC 地址
+  late final NcmService _service;
+  NcmServiceStatus _status = const NcmServiceStatus.disabled();
   String _androidMac = '02:42:AC:11:00:02';
-
-  /// USB 侧 MAC 地址
   String _usbMac = '02:42:AC:11:00:03';
-
-  /// DHCP 服务开关状态（默认开启）
+  String _phoneIp = '192.168.42.129';
+  String _computerIp = '192.168.42.2';
   bool _dhcpEnabled = true;
+  bool _useClash = false;
+  bool _clashAvailable = false;
+  bool _loading = true;
+  bool _operating = false;
+  String? _error;
 
-  /// 要从 Android 访问设备所用的 IP 地址
-  String _deviceIp = '192.168.42.2';
+  @override
+  void initState() {
+    super.initState();
+    _service = widget.service ?? NcmService.instance;
+    _load();
+  }
 
-  /// 要从设备访问 Android 所用的 IP 地址
-  String _androidIp = '192.168.42.129';
+  Future<void> _load() async {
+    developer.log('Loading NCM page state', name: 'HyperUSB.NCM');
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final values = await Future.wait<Object?>([
+        _service.status(),
+        _service.activeClashTunnel(),
+      ]);
+      final status = values[0] as NcmServiceStatus;
+      if (!mounted) return;
+      setState(() {
+        _status = status;
+        _clashAvailable = values[1] is String;
+        _useClash =
+            status.mode == NcmEgressMode.clash ||
+            (!status.enabled && _clashAvailable);
+        _androidMac = status.deviceMac?.toUpperCase() ?? _androidMac;
+        _usbMac = status.hostMac?.toUpperCase() ?? _usbMac;
+        _phoneIp =
+            status.phoneIp ?? preferences.getString('ncm.phone_ip') ?? _phoneIp;
+        _computerIp =
+            status.computerIp ??
+            preferences.getString('ncm.computer_ip') ??
+            _computerIp;
+        _dhcpEnabled =
+            status.dhcpEnabled ??
+            preferences.getBool('ncm.dhcp_enabled') ??
+            _dhcpEnabled;
+        _error = status.error;
+      });
+      developer.log(
+        'NCM page ready: enabled=${status.enabled}, clashAvailable=$_clashAvailable',
+        name: 'HyperUSB.NCM',
+      );
+    } catch (error) {
+      developer.log('NCM page load failed', name: 'HyperUSB.NCM', error: error);
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
 
-  /// 流量代理开关状态
-  bool _proxyEnabled = false;
+  Future<void> _toggle(bool enabled) async {
+    developer.log(
+      'NCM master switch requested: enabled=$enabled, operating=$_operating',
+      name: 'HyperUSB.NCM',
+    );
+    if (_operating) return;
+    setState(() {
+      _operating = true;
+      _error = null;
+    });
+    try {
+      if (enabled) {
+        final status = await _service.enable(
+          deviceMac: normalizeMac(_androidMac),
+          hostMac: normalizeMac(_usbMac),
+          mode: _useClash ? NcmEgressMode.clash : NcmEgressMode.direct,
+          addresses: NcmIpConfiguration(
+            phoneIp: _phoneIp,
+            computerIp: _computerIp,
+            dhcpEnabled: _dhcpEnabled,
+          ),
+        );
+        if (mounted) setState(() => _status = status);
+        developer.log('NCM enable completed', name: 'HyperUSB.NCM');
+      } else {
+        await _service.disable();
+        if (mounted) {
+          setState(() => _status = const NcmServiceStatus.disabled());
+        }
+        developer.log('NCM disable completed', name: 'HyperUSB.NCM');
+      }
+    } catch (error) {
+      developer.log(
+        'NCM master switch failed',
+        name: 'HyperUSB.NCM',
+        error: error,
+      );
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _operating = false);
+    }
+  }
 
-  /// 重新生成 Android 侧 MAC 地址
   void _refreshAndroidMac() {
-    setState(() {
-      _androidMac = generateRandomMac();
-    });
+    if (_status.enabled || _operating) return;
+    setState(() => _androidMac = generateRandomMac());
   }
 
-  /// 重新生成 USB 侧 MAC 地址
   void _refreshUsbMac() {
-    setState(() {
-      _usbMac = generateRandomMac();
-    });
+    if (_status.enabled || _operating) return;
+    setState(() => _usbMac = generateRandomMac());
   }
 
-  /// 打开 MAC 地址手动编辑弹窗
   void _openEditMacDialog({required bool isAndroid}) {
+    if (_status.enabled || _operating) return;
     final l10n = context.l10n;
-    final title = isAndroid
-        ? '${l10n.text('editMacTitle')} (${l10n.text('androidMacAddress')})'
-        : '${l10n.text('editMacTitle')} (${l10n.text('usbMacAddress')})';
-    final initialValue = isAndroid ? _androidMac : _usbMac;
-
     MacEditDialog.show(
       context,
-      title: title,
-      initialValue: initialValue,
-      onSave: (newMac) {
-        setState(() {
-          if (isAndroid) {
-            _androidMac = newMac;
-          } else {
-            _usbMac = newMac;
-          }
-        });
-      },
+      title: isAndroid
+          ? '${l10n.text('editMacTitle')} (${l10n.text('androidMacAddress')})'
+          : '${l10n.text('editMacTitle')} (${l10n.text('usbMacAddress')})',
+      initialValue: isAndroid ? _androidMac : _usbMac,
+      onSave: (value) => setState(() {
+        if (isAndroid) {
+          _androidMac = value;
+        } else {
+          _usbMac = value;
+        }
+      }),
     );
   }
 
-  /// 打开 IP 地址编辑弹窗
-  void _openEditIpDialog({required bool isDevice}) {
-    final l10n = context.l10n;
-    final targetDescription = isDevice
-        ? l10n.text('accessDeviceFromAndroid')
-        : l10n.text('accessAndroidFromDevice');
-    final initialValue = isDevice ? _deviceIp : _androidIp;
-
+  void _openEditIpDialog({
+    required String title,
+    required String value,
+    required ValueChanged<String> onSave,
+  }) {
+    if (_status.enabled || _operating || _loading) return;
     IpEditDialog.show(
       context,
-      targetDescription: targetDescription,
-      initialValue: initialValue,
-      onSave: (newIp) {
-        setState(() {
-          if (isDevice) {
-            _deviceIp = newIp;
-          } else {
-            _androidIp = newIp;
-          }
-        });
-      },
+      targetDescription: title,
+      initialValue: value,
+      onSave: onSave,
     );
+  }
+
+  void _updateIpSettings({
+    String? phoneIp,
+    String? computerIp,
+    bool? dhcpEnabled,
+  }) {
+    setState(() {
+      _phoneIp = phoneIp ?? _phoneIp;
+      _computerIp = computerIp ?? _computerIp;
+      _dhcpEnabled = dhcpEnabled ?? _dhcpEnabled;
+    });
+    _persistIpSettings();
+  }
+
+  Future<void> _persistIpSettings() async {
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString('ncm.phone_ip', _phoneIp);
+    await preferences.setString('ncm.computer_ip', _computerIp);
+    await preferences.setBool('ncm.dhcp_enabled', _dhcpEnabled);
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
-
+    final switchLocked = _operating || _loading;
+    final settingsLocked = _status.enabled || switchLocked;
     return DeviceScaffold(
       title: l10n.text('virtualNetwork'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 1. NCM 虚拟网卡总开关卡片
           NetMasterCard(
-            enabled: _ncmEnabled,
-            onChanged: (val) => setState(() => _ncmEnabled = val),
+            enabled: _status.enabled,
+            onChanged: switchLocked ? null : _toggle,
           ),
-
-          // 2. 网卡设置小节 (Android 侧与 USB 侧 MAC 地址，支持点击编辑与刷新)
+          const SizedBox(height: 14),
           DeviceSection(l10n.text('networkSettings')),
           NetMacSettingsCard(
             androidMac: _androidMac,
@@ -123,23 +214,52 @@ class _NetScreenState extends State<NetScreen> {
             onRefreshUsbMac: _refreshUsbMac,
           ),
           const SizedBox(height: 14),
-
-          // 3. DHCP 设置卡片 (DHCP 开关与双向 IP 地址)
-          NetDhcpCard(
+          DeviceSection(l10n.text('ipAddressSettings')),
+          NetIpSettingsCard(
+            phoneIp: _phoneIp,
+            computerIp: _computerIp,
             dhcpEnabled: _dhcpEnabled,
-            deviceIp: _deviceIp,
-            androidIp: _androidIp,
-            onToggleDhcp: (val) => setState(() => _dhcpEnabled = val),
-            onEditDeviceIp: () => _openEditIpDialog(isDevice: true),
-            onEditAndroidIp: () => _openEditIpDialog(isDevice: false),
+            enabled: !settingsLocked,
+            onToggleDhcp: (value) => _updateIpSettings(dhcpEnabled: value),
+            onEditPhoneIp: () => _openEditIpDialog(
+              title: l10n.text('phoneIpAddress'),
+              value: _phoneIp,
+              onSave: (value) => _updateIpSettings(phoneIp: value),
+            ),
+            onEditComputerIp: () => _openEditIpDialog(
+              title: l10n.text('computerIpAddress'),
+              value: _computerIp,
+              onSave: (value) => _updateIpSettings(computerIp: value),
+            ),
           ),
           const SizedBox(height: 14),
-
-          // 4. 流量代理卡片 (是否一并使用安卓代理)
-          NetTrafficProxyCard(
-            enabled: _proxyEnabled,
-            onChanged: (val) => setState(() => _proxyEnabled = val),
+          NetClashCard(
+            enabled: _useClash,
+            available: _clashAvailable,
+            locked: settingsLocked,
+            onChanged: (value) => setState(() => _useClash = value),
           ),
+          if (_status.enabled) ...[
+            const SizedBox(height: 14),
+            NetRuntimeStatusCard(
+              ifname: _status.ifname,
+              subnet: _status.subnet,
+              phoneIp: _status.phoneIp,
+              computerIp: _status.computerIp,
+              dhcpEnabled: _status.dhcpEnabled ?? false,
+              egress: _status.egress,
+              clash: _status.mode == NcmEgressMode.clash,
+            ),
+          ],
+          if (_error != null) ...[
+            const SizedBox(height: 14),
+            DeviceCard(
+              child: Text(
+                _error!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          ],
         ],
       ),
     );

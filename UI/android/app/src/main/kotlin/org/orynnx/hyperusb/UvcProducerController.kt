@@ -4,8 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -44,6 +49,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         private const val WIDTH = 1280
         private const val HEIGHT = 720
         private const val FPS = 30
+        // 640 KiB * 30 FPS = 19.7 MiB/s，给 USB 2.0 HS UVC 传输保留足够余量。
+        private const val MAX_MJPEG_FRAME_BYTES = 640 * 1024
         private const val MSG_HELLO = 1
         private const val MSG_FORMAT = 2
         private const val MSG_STREAM_ON = 3
@@ -65,31 +72,13 @@ class UvcProducerController(private val activity: Activity) : Closeable {
     private val fileExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var fileTask: Future<*>? = null
     private val running = AtomicBoolean(false)
-    private var outputWidth = WIDTH
-    private var outputHeight = HEIGHT
-    private var outputFps = FPS
+    private var captureWidth = WIDTH
+    private var captureHeight = HEIGHT
+    @Volatile private var rotationDegrees = 0
 
-    fun cameraCapability(sourceName: String): Map<String, Any> {
-        val front = when (sourceName) {
-            "back" -> false
-            "front" -> true
-            else -> error("Camera capability requested for a non-camera source")
-        }
-        val capability = selectCameraCapability(front)
-        return mapOf(
-            "width" to capability.size.width,
-            "height" to capability.size.height,
-            "fps" to capability.fpsRange.upper,
-            "format" to "mjpeg",
-        )
-    }
-
-    fun start(sourceName: String, videoUri: String?, width: Int, height: Int, fps: Int): Map<String, Any> {
+    fun start(sourceName: String, videoUri: String?): Map<String, Any> {
         stopInternal(stopScreenService = false)
-        require(width > 0 && height > 0 && fps > 0) { "Invalid UVC output capability" }
-        outputWidth = width
-        outputHeight = height
-        outputFps = fps
+        rotationDegrees = 0
         val requestedSource = when (sourceName) {
             "back" -> Source.BACK
             "front" -> Source.FRONT
@@ -109,7 +98,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
             error("Select an MP4 file first")
         }
 
-        val opened = RootUvcSocket(outputWidth, outputHeight, outputFps)
+        val opened = RootUvcSocket(WIDTH, HEIGHT, FPS)
         opened.open()
         socket = opened
         this.source = requestedSource
@@ -128,21 +117,31 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         return mapOf(
             "running" to true,
             "source" to sourceName,
-            "width" to outputWidth,
-            "height" to outputHeight,
-            "fps" to outputFps,
+            "width" to WIDTH,
+            "height" to HEIGHT,
+            "fps" to FPS,
             "format" to "mjpeg",
+            "rotation" to rotationDegrees,
         )
     }
 
     fun status(): Map<String, Any> = mapOf(
         "running" to running.get(),
         "source" to (source?.name?.lowercase() ?: ""),
-        "width" to outputWidth,
-        "height" to outputHeight,
-        "fps" to outputFps,
+        "width" to WIDTH,
+        "height" to HEIGHT,
+        "fps" to FPS,
         "format" to "mjpeg",
+        "rotation" to rotationDegrees,
     )
+
+    /** 固定 UVC 描述符无需重建，旋转只改变后续 Producer 帧的像素方向。 */
+    fun setRotation(rotation: Int): Map<String, Any> {
+        require(rotation in setOf(0, 90, 180, 270)) { "Invalid UVC rotation" }
+        require(running.get()) { "UVC producer is not running" }
+        rotationDegrees = rotation
+        return status()
+    }
 
     fun stop(): Map<String, Any> = stopInternal(stopScreenService = true)
 
@@ -163,6 +162,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         val activeSocket = socket
         socket = null
         source = null
+        rotationDegrees = 0
 
         // A file decoder can be waiting inside MediaMetadataRetriever. Cancel
         // it before releasing other frame consumers so it cannot emit again.
@@ -199,27 +199,34 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         fileExecutor.shutdownNow()
     }
 
-    private data class CameraCapability(val id: String, val size: Size, val fpsRange: android.util.Range<Int>)
+    private data class CameraCapability(
+        val id: String,
+        val size: Size,
+        val fpsRange: android.util.Range<Int>,
+    )
+
+    private fun findCameraId(manager: CameraManager, front: Boolean): String =
+        manager.cameraIdList.firstOrNull { id ->
+            manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
+                if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        } ?: error("Requested camera is unavailable")
 
     private fun selectCameraCapability(front: Boolean): CameraCapability {
         val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val cameraId = manager.cameraIdList.firstOrNull { id ->
-            manager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) == if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
-        } ?: error("Requested camera is unavailable")
+        val cameraId = findCameraId(manager, front)
         val characteristics = manager.getCameraCharacteristics(cameraId)
-        val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(ImageFormat.JPEG)
-            ?.toList()
+        val map = requireNotNull(
+            characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP),
+        ) { "This camera does not expose a stream configuration map" }
+        val sizes: List<Size> = map.getOutputSizes(ImageFormat.JPEG)
             ?.filter { it.width > 0 && it.height > 0 }
             ?: emptyList()
         require(sizes.isNotEmpty()) { "This camera does not provide JPEG output" }
-        val targetArea = WIDTH.toLong() * HEIGHT
-        val targetRatio = WIDTH.toDouble() / HEIGHT
+        // 采集尺寸可以因硬件不同而不同；最终统一信箱填充为 1280x720。
         val size = sizes.minWithOrNull(
             compareBy<Size>(
-                { kotlin.math.abs(it.width.toDouble() / it.height - targetRatio) },
-                { kotlin.math.abs(it.width.toLong() * it.height - targetArea) },
+                { kotlin.math.abs(it.width.toDouble() / it.height - WIDTH.toDouble() / HEIGHT) },
+                { kotlin.math.abs(it.width.toLong() * it.height - WIDTH.toLong() * HEIGHT) },
             ),
         )!!
         val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
@@ -229,25 +236,28 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         val fpsRange = ranges.minWithOrNull(
             compareBy<android.util.Range<Int>>(
                 { if (it.lower == it.upper) 0 else 1 },
+                { if (it.contains(FPS)) 0 else 1 },
                 { kotlin.math.abs(it.upper - FPS) },
             ),
         )!!
+        require(fpsRange.contains(FPS)) {
+            "This camera cannot provide the fixed UVC 30 FPS mode"
+        }
         return CameraCapability(cameraId, size, fpsRange)
     }
 
     private fun startCamera(front: Boolean) {
         val manager = activity.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val capability = selectCameraCapability(front)
-        require(capability.size == Size(outputWidth, outputHeight)) {
-            "UVC descriptor does not match the selected camera output size"
-        }
+        captureWidth = capability.size.width
+        captureHeight = capability.size.height
         val thread = HandlerThread("hyperusb-uvc-camera").also { it.start() }
         cameraThread = thread
         val handler = Handler(thread.looper)
-        reader = ImageReader.newInstance(outputWidth, outputHeight, ImageFormat.JPEG, 3).also { imageReader ->
+        reader = ImageReader.newInstance(captureWidth, captureHeight, ImageFormat.JPEG, 3).also { imageReader ->
             imageReader.setOnImageAvailableListener({ sourceReader ->
                 sourceReader.acquireLatestImage()?.use { image ->
-                    sendMjpeg(readJpeg(image))
+                    sendMjpeg(transformJpeg(readJpeg(image)))
                 }
             }, handler)
         }
@@ -287,7 +297,11 @@ class UvcProducerController(private val activity: Activity) : Closeable {
             ?: error("Screen capture permission has not been granted")
         capture.registerCallback(projectionCallback, Handler(activity.mainLooper))
         registeredProjection = capture
-        reader = ImageReader.newInstance(outputWidth, outputHeight, PixelFormat.RGBA_8888, 3).also { imageReader ->
+        val metrics = activity.resources.displayMetrics
+        val size = fitWithin(metrics.widthPixels, metrics.heightPixels)
+        captureWidth = size.width
+        captureHeight = size.height
+        reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3).also { imageReader ->
             imageReader.setOnImageAvailableListener({ sourceReader ->
                 sourceReader.acquireLatestImage()?.use { image ->
                     sendMjpeg(rgbaToMjpeg(image))
@@ -296,8 +310,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         }
         display = capture.createVirtualDisplay(
             "HyperUSB UVC screen",
-            outputWidth,
-            outputHeight,
+            captureWidth,
+            captureHeight,
             activity.resources.displayMetrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader!!.surface,
@@ -314,7 +328,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                 val durationUs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
                 require(durationUs > 0) { "The selected MP4 has no video duration" }
                 var timestampUs = 0L
-                val frameIntervalUs = 1_000_000L / outputFps
+                val frameIntervalUs = 1_000_000L / FPS
                 while (running.get() && source == Source.FILE && !Thread.currentThread().isInterrupted) {
                     if (!socketIsStreaming()) {
                         Thread.sleep(30)
@@ -322,12 +336,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                     }
                     val bitmap = retriever.getFrameAtTime(timestampUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     if (bitmap != null) {
-                        val scaled = Bitmap.createScaledBitmap(bitmap, outputWidth, outputHeight, true)
-                        val bytes = java.io.ByteArrayOutputStream().use { output ->
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 88, output)
-                            output.toByteArray()
-                        }
-                        if (scaled !== bitmap) scaled.recycle()
+                        val bytes = transformBitmap(bitmap)
                         bitmap.recycle()
                         sendMjpeg(bytes)
                     }
@@ -348,8 +357,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         }
     }
 
-    private fun sendMjpeg(bytes: ByteArray) {
-        if (running.get() && socketIsStreaming()) socket?.sendFrame(bytes)
+    private fun sendMjpeg(bytes: ByteArray?) {
+        if (bytes != null && running.get() && socketIsStreaming()) socket?.sendFrame(bytes)
     }
 
     private fun readJpeg(image: Image): ByteArray {
@@ -357,15 +366,15 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         return ByteArray(buffer.remaining()).also(buffer::get)
     }
 
-    private fun rgbaToMjpeg(image: Image): ByteArray {
+    private fun rgbaToMjpeg(image: Image): ByteArray? {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val rowStride = plane.rowStride
         val pixelStride = plane.pixelStride
-        val pixels = IntArray(outputWidth * outputHeight)
+        val pixels = IntArray(captureWidth * captureHeight)
         var outputIndex = 0
-        for (y in 0 until outputHeight) {
-            for (x in 0 until outputWidth) {
+        for (y in 0 until captureHeight) {
+            for (x in 0 until captureWidth) {
                 val position = y * rowStride + x * pixelStride
                 val r = buffer.get(position).toInt() and 0xff
                 val g = buffer.get(position + 1).toInt() and 0xff
@@ -373,17 +382,81 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                 pixels[outputIndex++] = android.graphics.Color.rgb(r, g, b)
             }
         }
-        val bitmap = Bitmap.createBitmap(pixels, outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(pixels, captureWidth, captureHeight, Bitmap.Config.ARGB_8888)
         return try {
-            java.io.ByteArrayOutputStream().use { output ->
-                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
-                    "Unable to encode the screen frame as MJPEG"
-                }
-                output.toByteArray()
-            }
+            transformBitmap(bitmap)
         } finally {
             bitmap.recycle()
         }
+    }
+
+    /** 所有来源等比信箱填充为固定 720p，避免改变原始画面比例。 */
+    private fun transformJpeg(bytes: ByteArray): ByteArray? {
+        val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            ?: error("Unable to decode camera JPEG")
+        return try {
+            transformBitmap(bitmap)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun transformBitmap(bitmap: Bitmap): ByteArray? {
+        val canvasBitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
+        val rotation = rotationDegrees
+        val rotated = if (rotation == 0) {
+            bitmap
+        } else {
+            Bitmap.createBitmap(
+                bitmap,
+                0,
+                0,
+                bitmap.width,
+                bitmap.height,
+                Matrix().apply { postRotate(rotation.toFloat()) },
+                true,
+            )
+        }
+        return try {
+            val scale = minOf(WIDTH.toFloat() / rotated.width, HEIGHT.toFloat() / rotated.height)
+            val drawWidth = rotated.width * scale
+            val drawHeight = rotated.height * scale
+            Canvas(canvasBitmap).apply {
+                drawColor(Color.BLACK)
+                drawBitmap(
+                    rotated,
+                    null,
+                    RectF((WIDTH - drawWidth) / 2, (HEIGHT - drawHeight) / 2, (WIDTH + drawWidth) / 2, (HEIGHT + drawHeight) / 2),
+                    Paint(Paint.FILTER_BITMAP_FLAG),
+                )
+            }
+            encodeWithinUsb2Budget(canvasBitmap)
+        } finally {
+            if (rotated !== bitmap) rotated.recycle()
+            canvasBitmap.recycle()
+        }
+    }
+
+    /** 将复杂画面逐级降低 JPEG 质量；仍超限时丢帧而不是挤占 USB 2.0 带宽。 */
+    private fun encodeWithinUsb2Budget(bitmap: Bitmap): ByteArray? {
+        for (quality in intArrayOf(75, 65, 55, 45, 35)) {
+            val bytes = java.io.ByteArrayOutputStream().use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)) {
+                    "Unable to encode the UVC MJPEG frame"
+                }
+                output.toByteArray()
+            }
+            if (bytes.size <= MAX_MJPEG_FRAME_BYTES) return bytes
+        }
+        return null
+    }
+
+    private fun fitWithin(width: Int, height: Int): Size {
+        val scale = minOf(WIDTH.toDouble() / width, HEIGHT.toDouble() / height, 1.0)
+        return Size(
+            ((width * scale).toInt().coerceAtLeast(2)) and -2,
+            ((height * scale).toInt().coerceAtLeast(2)) and -2,
+        )
     }
 
     private class RootUvcSocket(

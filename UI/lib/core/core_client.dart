@@ -70,13 +70,60 @@ class CoreImageProbe {
   );
 }
 
+class CoreNetworkStatus {
+  const CoreNetworkStatus({
+    required this.enabled,
+    this.ifname,
+    this.deviceMac,
+    this.hostMac,
+  });
+
+  final bool enabled;
+  final String? ifname;
+  final String? deviceMac;
+  final String? hostMac;
+
+  factory CoreNetworkStatus.fromJson(Map<String, dynamic> json) =>
+      CoreNetworkStatus(
+        enabled: json['enabled'] == true,
+        ifname: json['ifname'] as String?,
+        deviceMac: json['deviceMac'] as String?,
+        hostMac: json['hostMac'] as String?,
+      );
+}
+
 class CoreClient {
   CoreClient(this._root);
   final RootShellService _root;
   static const socketPath = '/data/adb/usb_sub/usb.sock';
 
   Future<void> ping() async => _send('PING');
-  Future<void> setConfig(String path) async => _send('SET $path');
+  Future<void> setConfig(String path) async {
+    try {
+      await _send('SET $path');
+    } on CoreException catch (error) {
+      if (error.code != CoreErrorCode.unavailable) rethrow;
+      // A USB role change can close the calling shell transport after Core
+      // commits the snapshot but before its OK reaches the client. SET is
+      // declarative and idempotent, so the same SET safely verifies the result.
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await _send('SET $path');
+    }
+  }
+
+  Future<CoreNetworkStatus> getNetworkStatus() async {
+    final response = await _send('NET_STATUS');
+    try {
+      return CoreNetworkStatus.fromJson(
+        jsonDecode(response) as Map<String, dynamic>,
+      );
+    } catch (_) {
+      throw CoreException(
+        CoreErrorCode.unknown,
+        'Core returned an invalid NET_STATUS payload.',
+      );
+    }
+  }
 
   Future<CoreImageProbe> probeImage(String path) async {
     if (!path.startsWith('/')) {
@@ -127,12 +174,48 @@ class CoreClient {
   Future<String> _send(String request) async {
     final payload = RootShellService.shellQuote('$request\n');
     final socket = RootShellService.shellQuote(socketPath);
+    final responsePrefix = RootShellService.shellQuote(
+      '/data/adb/usb_sub/.client-response.',
+    );
     try {
       final output = await _root.runRootCommand(
-        'printf %s $payload | toybox nc -w 10 -U $socket',
-        timeout: const Duration(seconds: 15),
+        // toybox nc's -q is a hard post-EOF deadline, not a half-close. A SET
+        // that rebuilds ConfigFS can legitimately take longer than one second.
+        // Keep nc alive, poll its private output file, then terminate it as soon
+        // as Core has written the first complete protocol response.
+        '''
+response_file=$responsePrefix\$\$
+rm -f "\$response_file"
+printf %s $payload | toybox nc -q 30 -w 10 -U $socket > "\$response_file" &
+client_pid=\$!
+attempt=0
+while [ \$attempt -lt 400 ]; do
+  if [ -s "\$response_file" ]; then break; fi
+  if ! kill -0 "\$client_pid" 2>/dev/null; then break; fi
+  sleep 0.05
+  attempt=\$((attempt + 1))
+done
+kill "\$client_pid" 2>/dev/null || true
+wait "\$client_pid" 2>/dev/null || true
+head -n 1 "\$response_file" 2>/dev/null || true
+rm -f "\$response_file"
+''',
+        timeout: const Duration(seconds: 25),
       );
-      final line = output.trim();
+      // Magisk/su implementations may print a notice before the command's
+      // stdout. Some toybox/netcat combinations also append ERR invalid_command
+      // after the real response. Select the first line that actually belongs
+      // to the Core protocol and ignore unrelated shell output.
+      final line = output
+          .split(RegExp(r'\r?\n'))
+          .map((value) => value.trim())
+          .firstWhere(
+            (value) =>
+                value == 'OK' ||
+                value.startsWith('OK ') ||
+                value.startsWith('ERR '),
+            orElse: () => '',
+          );
       if (line == 'OK') return '';
       if (line.startsWith('OK ')) return line.substring(3);
       if (line.startsWith('ERR ')) throw _mapError(line.substring(4).trim());

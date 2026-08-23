@@ -97,18 +97,23 @@ class CoreDeploymentService {
   }
 
   Future<void> stop() async {
-    final qPid = RootShellService.shellQuote(pidFile);
     final qBin = RootShellService.shellQuote(binary);
     final qDeletedBin = RootShellService.shellQuote('$binary (deleted)');
     await _root.runRootCommand(
-      // argv[0] is not a stable identity on Android: the daemon is commonly
-      // shown as just "hyperusbd", and toybox tr does not reliably translate
-      // the NUL separators in /proc/<pid>/cmdline.  Verify the actual
-      // executable instead.  After an atomic replacement, Linux appends
-      // " (deleted)" to the old process's executable link, which is still the
-      // exact daemon we must stop before starting its replacement.
-      'if [ -r $qPid ]; then p=\$(cat $qPid); case \$p in *[!0-9]*|\'\') ;; *) target=\$(readlink /proc/\$p/exe 2>/dev/null || true); if [ "\$target" = $qBin ] || [ "\$target" = $qDeletedBin ]; then kill -TERM \$p || true; for i in \$(seq 1 20); do [ -e /proc/\$p ] || break; sleep 0.1; done; fi ;; esac; fi',
+      // The PID file is advisory only. A daemon started by an older build or a
+      // boot service may own the Unix socket without that file. Match the
+      // resolved executable exactly so recovery cannot terminate an unrelated
+      // process which merely contains "hyperusbd" in argv.
+      'for proc_path in /proc/[0-9]*; do p=\${proc_path#/proc/}; target=\$(readlink "\$proc_path/exe" 2>/dev/null || true); if [ "\$target" = $qBin ] || [ "\$target" = $qDeletedBin ]; then kill -TERM "\$p" 2>/dev/null || true; for i in \$(seq 1 20); do [ -e "\$proc_path" ] || break; sleep 0.1; done; fi; done; rm -f ${RootShellService.shellQuote(pidFile)}',
     );
+  }
+
+  Future<bool> _hasReplacedDaemon() async {
+    final qDeletedBin = RootShellService.shellQuote('$binary (deleted)');
+    final result = await _root.runRootCommand(
+      'for proc_path in /proc/[0-9]*; do target=\$(readlink "\$proc_path/exe" 2>/dev/null || true); if [ "\$target" = $qDeletedBin ]; then echo yes; break; fi; done',
+    );
+    return result.trim() == 'yes';
   }
 
   Future<void> ensureReady() async {
@@ -122,7 +127,10 @@ class CoreDeploymentService {
       );
     }
     final changed = await deploy();
-    if (changed) await stop();
+    // An earlier daemon can survive an atomic binary replacement when its PID
+    // file is missing. It still answers PING through the old socket, so PING
+    // alone cannot prove that the currently installed Core is executing.
+    if (changed || await _hasReplacedDaemon()) await stop();
     await start();
   }
 

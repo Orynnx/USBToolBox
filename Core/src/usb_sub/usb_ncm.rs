@@ -146,12 +146,28 @@ impl UsbNcm {
                 "write_qmult",
             )?;
         }
-        write_attr(
-            &function_path.join("ifname"),
-            self.ifname.as_deref().unwrap_or(DEFAULT_IFNAME),
-            "write_ifname",
-        )?;
+        // Some vendor kernels allocate the NCM netdev correctly when the Function is created,
+        // but corrupt `dev->name` when ConfigFS' optional ifname template is written afterwards.
+        // Leaving the attribute untouched is therefore materially different from writing the
+        // kernel's current/default-looking value back to it.
+        if let Some(ifname) = &self.ifname {
+            write_attr(&function_path.join("ifname"), ifname, "write_ifname")?;
+        }
         Ok(())
+    }
+
+    /// Old HyperUSB builds always wrote [`DEFAULT_IFNAME`]. Return true when that persisted
+    /// Function must be recreated so a vendor kernel can allocate its native default netdev.
+    pub fn needs_legacy_ifname_repair(&self, function_path: impl AsRef<Path>) -> UsbResult<bool> {
+        if self.ifname.is_some() || !function_path.as_ref().is_dir() {
+            return Ok(false);
+        }
+        let path = function_path.as_ref().join("ifname");
+        match fs::read_to_string(&path) {
+            Ok(value) => Ok(value.trim() == DEFAULT_IFNAME),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(stage_error("inspect_legacy_ifname", &path, error)),
+        }
     }
 
     /// 读取 ConfigFS 中的命名模板，仅用于诊断；不能作为运行时 netdev 名称。
@@ -285,7 +301,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         for name in ["dev_addr", "host_addr", "ifname", "qmult"] {
-            std::fs::write(root.join(name), if name == "qmult" { "99" } else { "" }).unwrap();
+            let initial = match name {
+                "ifname" => "kernel%d",
+                "qmult" => "99",
+                _ => "",
+            };
+            std::fs::write(root.join(name), initial).unwrap();
         }
         let ncm = UsbNcm {
             device_mac: MacAddress::parse("02:48:59:50:45:01").unwrap(),
@@ -304,9 +325,60 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(root.join("ifname")).unwrap(),
-            DEFAULT_IFNAME
+            "kernel%d"
         );
         assert_eq!(std::fs::read_to_string(root.join("qmult")).unwrap(), "99");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn writes_ifname_only_when_explicitly_requested() {
+        let root = std::env::temp_dir().join(format!(
+            "hyperusb-ncm-explicit-ifname-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["dev_addr", "host_addr", "ifname"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let ncm = UsbNcm {
+            device_mac: MacAddress::parse("02:48:59:50:45:01").unwrap(),
+            host_mac: MacAddress::parse("02:48:59:50:45:02").unwrap(),
+            qmult: None,
+            ifname: Some("usb%d".into()),
+        };
+        ncm.configure_function(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("ifname")).unwrap(),
+            "usb%d"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detects_only_legacy_implicit_ifname_for_repair() {
+        let root = std::env::temp_dir().join(format!(
+            "hyperusb-ncm-ifname-repair-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ifname"), DEFAULT_IFNAME).unwrap();
+        let implicit = UsbNcm {
+            device_mac: MacAddress::parse("02:48:59:50:45:01").unwrap(),
+            host_mac: MacAddress::parse("02:48:59:50:45:02").unwrap(),
+            qmult: None,
+            ifname: None,
+        };
+        assert!(implicit.needs_legacy_ifname_repair(&root).unwrap());
+        std::fs::write(root.join("ifname"), "usb%d").unwrap();
+        assert!(!implicit.needs_legacy_ifname_repair(&root).unwrap());
+        let explicit = UsbNcm {
+            ifname: Some(DEFAULT_IFNAME.into()),
+            ..implicit
+        };
+        assert!(!explicit.needs_legacy_ifname_repair(&root).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 

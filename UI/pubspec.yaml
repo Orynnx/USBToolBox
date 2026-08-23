@@ -60,6 +60,7 @@ flutter:
 
   assets:
     - assets/core/arm64-v8a/hyperusbd
+    - assets/ncm/ncm_runtime.sh
 
   # The following line ensures that the Material Icons font is
   # included with your application, so that you can use the icons in

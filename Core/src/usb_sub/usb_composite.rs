@@ -92,7 +92,15 @@ impl UsbComposite {
             }
 
             if let Some(ncm) = &profile.ncm {
-                let path = self.controller.function_path(NCM_INSTANCE)?;
+                let mut path = self.controller.function_path(NCM_INSTANCE)?;
+                if ncm.needs_legacy_ifname_repair(&path)? {
+                    info!(
+                        "Recreating legacy NCM Function to restore the kernel-native interface name: {}",
+                        path.display()
+                    );
+                    self.controller.remove_function(NCM_INSTANCE)?;
+                    path = self.controller.function_path(NCM_INSTANCE)?;
+                }
                 ncm.configure_function(path)?;
                 self.controller.replace_function_link(NCM_INSTANCE)?;
             }

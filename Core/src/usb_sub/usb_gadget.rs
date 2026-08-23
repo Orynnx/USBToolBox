@@ -260,6 +260,24 @@ impl UsbGadgetController {
         }
     }
 
+    /// 删除一个已经解除 configuration 链接的 Function 实例。
+    ///
+    /// 仅用于修复旧版本遗留的、无法通过属性覆写安全恢复的 Function。不会删除 Gadget、
+    /// configuration 或其他 Function。
+    pub fn remove_function(&self, instance: &str) -> UsbResult<()> {
+        validate_component(instance, "Function")?;
+        self.unlink_function(instance)?;
+        let function = self.function_path(instance)?;
+        match fs::remove_dir(&function) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(UsbError::Unavailable(format!(
+                "remove_function stage=rmdir path={} error={error}",
+                function.display()
+            ))),
+        }
+    }
+
     /// 将文件系统缓冲刷新到 backing file，再绑定 UDC。
     pub fn sync_and_bind(&self, udc: &str, timeout: Duration) -> UsbResult<()> {
         let gadget = self.gadget_path();
