@@ -27,7 +27,7 @@ impl UsbConfiguration {
     }
 }
 
-/// `SET` 的声明式目标：活动 HyperUSB配置，或完全恢复 Android USB。
+/// v2 控制面的声明式目标：活动 HyperUSB配置，或完全恢复 Android USB。
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum UsbTargetState {

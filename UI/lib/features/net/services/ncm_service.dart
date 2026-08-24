@@ -1,13 +1,7 @@
-import 'dart:io';
-
-import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
-
-import '../../../core/daemon/core_client.dart';
-import '../../../core/daemon/core_deployment_service.dart';
-import '../../../core/daemon/root_shell_service.dart';
-import '../../../core/usb/usb_session_service.dart';
-import '../../disk/services/disk_storage_service.dart';
+import '../../../core/usb/application/ports/runtime_ports.dart';
+import '../../../core/usb/application/ports/manager_runtime_ports.dart';
+import '../../../core/usb/domain/usb_system_state.dart';
+import '../../../core/usb/infrastructure/runtime/ncm_script_installer.dart';
 import '../models/ncm_configuration.dart';
 
 enum NcmEgressMode { direct, clash }
@@ -42,59 +36,35 @@ class NcmServiceStatus {
   final String? error;
 }
 
-/// Owns only the IP layer placed on top of Core's CDC-NCM Function.  The
-/// Function itself remains configured by [UsbSessionService] and Core.
-class NcmService {
+/// Owns only the IP layer placed on top of Core's CDC-NCM Function. The
+/// orchestration-facing methods below never mutate USB composition; legacy
+/// enable/disable remain only as an upgrade facade.
+class NcmService implements NcmRuntimeDriver {
   NcmService({
-    RootShellService? root,
-    CoreDeploymentService? deployment,
-    CoreClient? client,
-    UsbSessionService? session,
-    DiskStorageService? disks,
-  }) : _root = root ?? RootShellService.shared,
-       _disks = disks ?? DiskStorageService() {
-    _client =
-        client ??
-        (identical(_root, RootShellService.shared)
-            ? CoreClient.shared
-            : CoreClient(_root));
-    _deployment =
-        deployment ??
-        (identical(_root, RootShellService.shared) &&
-                identical(_client, CoreClient.shared)
-            ? CoreDeploymentService.shared
-            : CoreDeploymentService(_root, _client));
-    _session =
-        session ??
-        (identical(_root, RootShellService.shared) &&
-                identical(_deployment, CoreDeploymentService.shared) &&
-                identical(_client, CoreClient.shared)
-            ? UsbSessionService.instance
-            : UsbSessionService(_root, _deployment, _client));
-  }
+    required ShellPort shell,
+    required CorePort core,
+    NcmScriptInstaller? scriptInstaller,
+  }) : _root = shell,
+       _client = core,
+       _scriptInstaller = scriptInstaller ?? NcmScriptInstaller(shell);
 
-  static final instance = NcmService();
-
-  static const _runtimeDir = '/data/adb/usb_sub/ncm';
+  static const _runtimeDir = NcmScriptInstaller.runtimeDirectory;
   static const _statePath = '$_runtimeDir/state';
-  static const _runtimeScript = '$_runtimeDir/ncm_runtime.sh';
+  static const _runtimeScript = NcmScriptInstaller.runtimeScript;
 
-  final RootShellService _root;
-  late final CoreDeploymentService _deployment;
-  late final CoreClient _client;
-  late final UsbSessionService _session;
-  final DiskStorageService _disks;
-  bool _runtimeScriptVerified = false;
+  final ShellPort _root;
+  final CorePort _client;
+  final NcmScriptInstaller _scriptInstaller;
 
   Future<void> resetAfterCoreRestart() async {
     // The ConfigFS Function disappears with Core, but DHCP/NAT helpers are
     // Manager-owned and otherwise survive as orphaned processes/rules.
-    final script = RootShellService.shellQuote(_runtimeScript);
-    final state = RootShellService.shellQuote(_statePath);
+    final script = shellQuote(_runtimeScript);
+    final state = shellQuote(_statePath);
     await _root.runRootCommand(
       'if [ -x $script ]; then $script stop; else rm -f $state; fi',
     );
-    _runtimeScriptVerified = false;
+    _scriptInstaller.invalidate();
   }
 
   Future<String?> activeClashTunnel() async {
@@ -106,8 +76,8 @@ class NcmService {
   }
 
   Future<NcmServiceStatus> status() async {
-    final net = await _client.getNetworkStatus();
-    if (!net.enabled) return const NcmServiceStatus.disabled();
+    final net = (await _client.getStatusV2()).network;
+    if (net == null || !net.enabled) return const NcmServiceStatus.disabled();
     final runtime = await _readRuntimeState();
     return NcmServiceStatus(
       enabled: true,
@@ -130,82 +100,86 @@ class NcmService {
     );
   }
 
-  Future<NcmServiceStatus> enable({
+  /// Starts Manager-owned IP/DHCP/NAT helpers for the ifname Core actually
+  /// observed. No ConfigFS path, template name, or Core apply appears here.
+  Future<NcmServiceStatus> attachCoreNetwork({
+    required String ifname,
     required String deviceMac,
     required String hostMac,
     required NcmEgressMode mode,
-    NcmIpConfiguration? addresses,
+    required NcmIpConfiguration addresses,
+    required String owner,
+    required String sessionToken,
   }) async {
+    final runtimeInterface = await _resolveInterface(ifname, deviceMac);
+    if (runtimeInterface == null) {
+      throw StateError('ncm_interface_unavailable');
+    }
     final clashTunnel = mode == NcmEgressMode.clash
         ? await activeClashTunnel()
         : null;
     if (mode == NcmEgressMode.clash && clashTunnel == null) {
       throw StateError('clash_not_running');
     }
-    try {
-      await _session.apply(
-        await _disks.load(),
-        ncm: NcmConfiguration(deviceMac: deviceMac, hostMac: hostMac),
-      );
-      var net = await _client.getNetworkStatus();
-      var runtimeInterface = net.enabled && net.ifname != null
-          ? await _resolveInterface(net.ifname!, net.deviceMac ?? deviceMac)
-          : null;
-      if (net.enabled && net.ifname != null && runtimeInterface == null) {
-        // A stale daemon session can retain an interface name after the kernel
-        // removed that netdev. Force one safe Core re-enumeration before the
-        // privileged network layer touches it.
-        await _session.apply(await _disks.load(), ncmEnabled: false);
-        await _session.apply(
-          await _disks.load(),
-          ncm: NcmConfiguration(deviceMac: deviceMac, hostMac: hostMac),
-        );
-        net = await _client.getNetworkStatus();
-        runtimeInterface = net.enabled && net.ifname != null
-            ? await _resolveInterface(net.ifname!, net.deviceMac ?? deviceMac)
-            : null;
-      }
-      if (!net.enabled || runtimeInterface == null) {
-        throw StateError('ncm_interface_unavailable');
-      }
-      // Android's Tethering service may update legacy iptables shortly after
-      // USB re-enumeration. Wait only until its existing table can be read,
-      // rather than imposing a fixed 1.2s delay on every successful enable.
-      await _waitForNetd();
-      await _startRuntime(
-        runtimeInterface,
-        mode,
-        addresses: addresses,
-        hostMac: hostMac,
-        clashTunnel: clashTunnel,
-      );
-      return status();
-    } catch (_) {
-      try {
-        await _stopRuntime();
-      } finally {
-        await _session.apply(await _disks.load(), ncmEnabled: false);
-      }
-      rethrow;
-    }
+    await _waitForNetd();
+    await _startRuntime(
+      runtimeInterface,
+      mode,
+      addresses: addresses,
+      hostMac: hostMac,
+      clashTunnel: clashTunnel,
+      owner: owner,
+      sessionToken: sessionToken,
+    );
+    return status();
   }
 
-  Future<void> disable() async {
-    Object? runtimeFailure;
-    try {
-      await _stopRuntime();
-    } catch (error) {
-      runtimeFailure = error;
-    }
-    await _session.apply(await _disks.load(), ncmEnabled: false);
-    if (runtimeFailure != null) {
-      Error.throwWithStackTrace(runtimeFailure, StackTrace.current);
-    }
+  /// Stops only helpers installed by this Manager. USB Function teardown is
+  /// always owned by UsbOrchestrator's Core transaction.
+  Future<void> detachCoreNetwork() => _stopRuntime();
+
+  @override
+  Future<void> start({
+    required String ifname,
+    required String deviceMac,
+    required String hostMac,
+    required String phoneIp,
+    required String computerIp,
+    required bool dhcpEnabled,
+    required bool useClash,
+    required String owner,
+    required String sessionToken,
+  }) async {
+    await attachCoreNetwork(
+      ifname: ifname,
+      deviceMac: deviceMac,
+      hostMac: hostMac,
+      mode: useClash ? NcmEgressMode.clash : NcmEgressMode.direct,
+      addresses: NcmIpConfiguration(
+        phoneIp: phoneIp,
+        computerIp: computerIp,
+        dhcpEnabled: dhcpEnabled,
+      ),
+      owner: owner,
+      sessionToken: sessionToken,
+    );
+  }
+
+  @override
+  Future<void> stop() => detachCoreNetwork();
+
+  @override
+  Future<RuntimeStatus> probe(CoreGatewaySnapshotLike snapshot) async {
+    final runtime = await status();
+    return RuntimeStatus(
+      phase: runtime.enabled ? RuntimePhase.ready : RuntimePhase.stopped,
+      lastError: runtime.error,
+    );
   }
 
   Future<Map<String, String>> _readRuntimeState() async {
     final raw = await _root.runRootCommand(
-      'if [ -r ${RootShellService.shellQuote(_statePath)} ]; then cat ${RootShellService.shellQuote(_statePath)}; fi',
+      'if [ -r ${shellQuote(_statePath)} ]; then cat ${shellQuote(_statePath)}; fi',
     );
     final values = <String, String>{};
     for (final line in raw.split('\n')) {
@@ -214,33 +188,6 @@ class NcmService {
       values[line.substring(0, divider)] = line.substring(divider + 1);
     }
     return values;
-  }
-
-  Future<void> _ensureRuntimeScript() async {
-    if (_runtimeScriptVerified) return;
-    final bytes = (await rootBundle.load(
-      'assets/ncm/ncm_runtime.sh',
-    )).buffer.asUint8List();
-    if (bytes.isEmpty) {
-      throw RootShellException(
-        'ncm_runtime_asset_missing',
-        'The bundled NCM runtime script is empty.',
-      );
-    }
-    final support = await getApplicationSupportDirectory();
-    final staged = File('${support.path}/ncm-runtime-stage.sh');
-    await staged.writeAsBytes(bytes, flush: true);
-    final qRuntime = RootShellService.shellQuote(_runtimeDir);
-    final qScript = RootShellService.shellQuote(_runtimeScript);
-    final qStage = RootShellService.shellQuote(staged.path);
-    await _root.runRootCommand(
-      'mkdir -p $qRuntime && chmod 700 $qRuntime && '
-      'if [ -f $qScript ] && cmp -s $qStage $qScript; then '
-      'chmod 700 $qScript; else cp $qStage $qScript.new && '
-      'chown 0:0 $qScript.new && chmod 700 $qScript.new && '
-      'mv -f $qScript.new $qScript; fi',
-    );
-    _runtimeScriptVerified = true;
   }
 
   Future<void> _waitForNetd() async {
@@ -267,6 +214,8 @@ class NcmService {
     NcmIpConfiguration? addresses,
     required String hostMac,
     String? clashTunnel,
+    String owner = 'legacy-manager',
+    String sessionToken = 'legacy',
   }) async {
     final selected = addresses ?? await _defaultAddresses();
     final subnet = _subnetOf(selected.phoneIp);
@@ -284,35 +233,33 @@ class NcmService {
     }
     final phoneIp = selected.phoneIp;
     final computerIp = selected.computerIp;
-    final qIf = RootShellService.shellQuote(ifname);
-    final qPhoneIp = RootShellService.shellQuote(phoneIp);
-    final qComputerIp = RootShellService.shellQuote(computerIp);
-    final qHostMac = RootShellService.shellQuote(hostMac);
+    final qIf = shellQuote(ifname);
+    final qPhoneIp = shellQuote(phoneIp);
+    final qComputerIp = shellQuote(computerIp);
+    final qHostMac = shellQuote(hostMac);
     final qDhcp = selected.dhcpEnabled ? 'true' : 'false';
-    final qMode = RootShellService.shellQuote(
-      mode == NcmEgressMode.clash ? 'clash' : 'direct',
-    );
-    final qTunnel = RootShellService.shellQuote(clashTunnel ?? '');
-    final qScript = RootShellService.shellQuote(_runtimeScript);
-    await _ensureRuntimeScript();
+    final qMode = shellQuote(mode == NcmEgressMode.clash ? 'clash' : 'direct');
+    final qTunnel = shellQuote(clashTunnel ?? '');
+    final qOwner = shellQuote(owner);
+    final qSessionToken = shellQuote(sessionToken);
+    final qScript = shellQuote(_runtimeScript);
+    await _scriptInstaller.ensureInstalled();
     await _root.runRootCommand(
       '$qScript start --ifname $qIf --phone-ip $qPhoneIp '
       '--computer-ip $qComputerIp --host-mac $qHostMac --dhcp $qDhcp '
-      '--mode $qMode --tunnel $qTunnel',
+      '--mode $qMode --tunnel $qTunnel --owner $qOwner --session-token $qSessionToken',
       timeout: const Duration(seconds: 30),
     );
   }
 
   Future<void> _stopRuntime() async {
-    await _ensureRuntimeScript();
-    await _root.runRootCommand(
-      '${RootShellService.shellQuote(_runtimeScript)} stop',
-    );
+    await _scriptInstaller.ensureInstalled();
+    await _root.runRootCommand('${shellQuote(_runtimeScript)} stop');
   }
 
   Future<String?> _resolveInterface(String reported, String deviceMac) async {
-    final qReported = RootShellService.shellQuote(reported);
-    final qDeviceMac = RootShellService.shellQuote(deviceMac.toLowerCase());
+    final qReported = shellQuote(reported);
+    final qDeviceMac = shellQuote(deviceMac.toLowerCase());
     final output = await _root.runRootCommand('''
 if ip link show dev $qReported >/dev/null 2>&1; then
   printf %s $qReported

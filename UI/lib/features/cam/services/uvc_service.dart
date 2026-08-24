@@ -1,11 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
-import '../../../core/daemon/core_client.dart';
-import '../../../core/daemon/core_deployment_service.dart';
-import '../../../core/daemon/root_shell_service.dart';
-import '../../../core/usb/usb_session_service.dart';
-import '../../disk/services/disk_storage_service.dart';
-import '../models/uvc_configuration.dart';
+import '../../../core/usb/application/ports/manager_runtime_ports.dart';
+import '../../../core/usb/application/ports/runtime_ports.dart';
+import '../../../core/usb/domain/usb_system_state.dart';
 import 'system_webcam_guard.dart';
 
 /// 页面可选的真实视频来源；输出规格不再由 UI 配置。
@@ -16,11 +15,13 @@ class UvcStreamStatus {
     required this.running,
     this.source,
     this.rotation = 0,
+    this.phase = 'stopped',
   });
 
   final bool running;
   final UvcSource? source;
   final int rotation;
+  final String phase;
 
   const UvcStreamStatus.stopped() : this(running: false);
 
@@ -30,58 +31,23 @@ class UvcStreamStatus {
       running: value['running'] as bool? ?? false,
       source: UvcSource.values.where((it) => it.name == sourceName).firstOrNull,
       rotation: (value['rotation'] as num?)?.toInt() ?? 0,
+      phase: value['state'] as String? ?? 'unknown',
     );
   }
 }
 
 /// 统一声明 USB 2.0 High-Speed 下保守且通用的 MJPEG 720p30 UVC 模式。
-class UvcService {
-  UvcService({
-    RootShellService? root,
-    CoreClient? client,
-    CoreDeploymentService? deployment,
-    UsbSessionService? session,
-    DiskStorageService? disks,
-  }) : _root = root ?? RootShellService.shared,
-       _disks = disks ?? DiskStorageService() {
-    _client =
-        client ??
-        (identical(_root, RootShellService.shared)
-            ? CoreClient.shared
-            : CoreClient(_root));
-    _deployment =
-        deployment ??
-        (identical(_root, RootShellService.shared) &&
-                identical(_client, CoreClient.shared)
-            ? CoreDeploymentService.shared
-            : CoreDeploymentService(_root, _client));
-    _session =
-        session ??
-        (identical(_root, RootShellService.shared) &&
-                identical(_deployment, CoreDeploymentService.shared) &&
-                identical(_client, CoreClient.shared)
-            ? UsbSessionService.instance
-            : UsbSessionService(_root, _deployment, _client));
-    _systemWebcam = SystemWebcamGuard(_root);
-  }
+class UvcService implements UvcRuntimeDriver {
+  UvcService(ShellPort shell) : _systemWebcam = SystemWebcamGuard(shell);
 
   static const _channel = MethodChannel('org.orynnx.hyperusb/uvc');
-  static final instance = UvcService();
-  static const _configuration = UvcConfiguration(
-    format: 'mjpeg',
-    width: 1280,
-    height: 720,
-    fps: 30,
-  );
-
-  final RootShellService _root;
-  late final CoreClient _client;
-  late final CoreDeploymentService _deployment;
-  late final UsbSessionService _session;
-  late final SystemWebcamGuard _systemWebcam;
-  final DiskStorageService _disks;
+  static const _events = EventChannel('org.orynnx.hyperusb/uvc_events');
+  final SystemWebcamGuard _systemWebcam;
   UvcStreamStatus _status = const UvcStreamStatus.stopped();
+  final _statusEvents = StreamController<UvcStreamStatus>.broadcast();
+  StreamSubscription<dynamic>? _nativeStateSubscription;
   UvcStreamStatus get status => _status;
+  Stream<UvcStreamStatus> get statusEvents => _statusEvents.stream;
 
   Future<void> resetAfterCoreRestart() async {
     // The native producer is Manager-owned, so stopping Core alone does not
@@ -90,7 +56,7 @@ class UvcService {
       await _channel.invokeMethod<void>('stop');
     } finally {
       await _systemWebcam.release();
-      _status = const UvcStreamStatus.stopped();
+      _publish(const UvcStreamStatus.stopped());
     }
   }
 
@@ -100,66 +66,6 @@ class UvcService {
   Future<bool> requestScreenCapture() async =>
       await _channel.invokeMethod<bool>('requestScreenCapture') ?? false;
 
-  /// 只有用户已经实际选定来源时才创建 UVC Function 和 Producer。
-  Future<UvcStreamStatus> start(UvcSource source, {String? videoUri}) async {
-    if ((source == UvcSource.back || source == UvcSource.front) &&
-        !await requestCameraPermission()) {
-      throw StateError('camera_permission_denied');
-    }
-    if (source == UvcSource.screen && !await requestScreenCapture()) {
-      throw StateError('screen_capture_permission_denied');
-    }
-    if (source == UvcSource.file && (videoUri == null || videoUri.isEmpty)) {
-      throw StateError('video_file_required');
-    }
-    await _systemWebcam.acquire();
-    try {
-      await _session.apply(await _disks.load(), uvc: _configuration);
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('start', {
-        'source': source.name,
-        'videoUri': ?videoUri,
-      });
-      if (raw == null) throw StateError('uvc_producer_did_not_start');
-      _status = UvcStreamStatus.fromMap(raw);
-      return _status;
-    } catch (_) {
-      try {
-        await _session.apply(await _disks.load(), uvcEnabled: false);
-      } finally {
-        await _systemWebcam.release();
-      }
-      rethrow;
-    }
-  }
-
-  /// 总开关关闭时，无论 Producer 是否已启动都确保 Core 不再声明 UVC Function。
-  Future<void> stop() async {
-    Object? failure;
-    StackTrace? failureStack;
-    try {
-      await _channel.invokeMethod<void>('stop');
-    } catch (error, stack) {
-      failure = error;
-      failureStack = stack;
-    }
-    try {
-      await _session.apply(await _disks.load(), uvcEnabled: false);
-    } catch (error, stack) {
-      failure ??= error;
-      failureStack ??= stack;
-    }
-    try {
-      await _systemWebcam.release();
-    } catch (error, stack) {
-      failure ??= error;
-      failureStack ??= stack;
-    }
-    _status = const UvcStreamStatus.stopped();
-    if (failure != null) {
-      Error.throwWithStackTrace(failure, failureStack ?? StackTrace.current);
-    }
-  }
-
   /// 旋转仅改变 Producer 的像素变换，固定的 720p UVC 描述符不会重新枚举。
   Future<UvcStreamStatus> setRotation(int rotation) async {
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
@@ -167,23 +73,87 @@ class UvcService {
       {'rotation': rotation},
     );
     if (raw == null) throw StateError('uvc_rotation_did_not_apply');
-    _status = UvcStreamStatus.fromMap(raw);
+    _publish(UvcStreamStatus.fromMap(raw));
     return _status;
   }
 
-  Future<UvcStreamStatus> refresh() async {
-    final values = await Future.wait<Object?>([
-      _client.getStatus(),
-      _channel.invokeMethod<Map<Object?, Object?>>('status'),
-    ]);
-    final core = values[0] as CoreStatus;
-    final raw = values[1] as Map<Object?, Object?>?;
-    final producer = raw == null
+  @override
+  Future<void> start({
+    required String source,
+    String? fileUri,
+    required int rotation,
+    required String socketPath,
+    required String sessionToken,
+  }) async {
+    final selected = UvcSource.values.byName(source);
+    if ((selected == UvcSource.back || selected == UvcSource.front) &&
+        !await requestCameraPermission()) {
+      throw StateError('camera_permission_denied');
+    }
+    if (selected == UvcSource.screen && !await requestScreenCapture()) {
+      throw StateError('screen_capture_permission_denied');
+    }
+    if (selected == UvcSource.file && (fileUri == null || fileUri.isEmpty)) {
+      throw StateError('video_file_required');
+    }
+    _listenNativeState();
+    await _systemWebcam.acquire();
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('start', {
+        'source': selected.name,
+        'videoUri': ?fileUri,
+        'socketPath': socketPath,
+        'sessionToken': sessionToken,
+      });
+      if (raw == null) throw StateError('uvc_producer_did_not_start');
+      _publish(UvcStreamStatus.fromMap(raw));
+      if (rotation != 0) await setRotation(rotation);
+    } catch (_) {
+      await _systemWebcam.release();
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    try {
+      await _channel.invokeMethod<void>('stop');
+    } finally {
+      await _systemWebcam.release();
+      _publish(const UvcStreamStatus.stopped());
+    }
+  }
+
+  @override
+  Future<RuntimeStatus> probe(CoreGatewaySnapshotLike snapshot) async {
+    final producer = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'status',
+    );
+    final status = producer == null
         ? const UvcStreamStatus.stopped()
-        : UvcStreamStatus.fromMap(raw);
-    _status = core.active && core.uvc && producer.running
-        ? producer
-        : const UvcStreamStatus.stopped();
-    return _status;
+        : UvcStreamStatus.fromMap(producer);
+    return RuntimeStatus(
+      phase: status.running ? RuntimePhase.ready : RuntimePhase.stopped,
+    );
+  }
+
+  void _listenNativeState() {
+    if (_nativeStateSubscription != null) return;
+    _nativeStateSubscription = _events.receiveBroadcastStream().listen((
+      dynamic value,
+    ) {
+      if (value is! Map) return;
+      final native = UvcStreamStatus.fromMap(Map<Object?, Object?>.from(value));
+      _publish(
+        native.phase == 'failed' || native.phase == 'stopped'
+            ? const UvcStreamStatus.stopped()
+            : native,
+      );
+    }, onError: (_) => _publish(const UvcStreamStatus.stopped()));
+  }
+
+  void _publish(UvcStreamStatus value) {
+    _status = value;
+    _statusEvents.add(value);
   }
 }

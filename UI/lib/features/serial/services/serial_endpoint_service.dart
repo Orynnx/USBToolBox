@@ -2,15 +2,15 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import '../../../core/daemon/root_shell_service.dart';
+import '../../../core/usb/application/ports/manager_runtime_ports.dart';
 
-/// The sole Manager-side owner of `/dev/ttyGS<n>`. It keeps one long-lived
+/// The sole Manager-side owner of the Core-observed CDC endpoint. It keeps one long-lived
 /// root reader and writer; individual terminal sends never reopen the endpoint.
 class SerialEndpointService {
   static const _readerPid = '/data/local/tmp/hyperusb-serial-reader.pid';
   static const _writerPid = '/data/local/tmp/hyperusb-serial-writer.pid';
   SerialEndpointService(this._root);
-  final RootShellService _root;
+  final ShellPort _root;
   final _received = StreamController<Uint8List>.broadcast();
   Process? _reader;
   Process? _writer;
@@ -18,11 +18,16 @@ class SerialEndpointService {
   Stream<Uint8List> get received => _received.stream;
   bool get isOpen => _reader != null && _writer != null;
 
-  Future<void> open() async {
+  /// Opens the endpoint observed by Core for the current USB session.
+  Future<void> open({required String? resolvedEndpoint}) async {
     if (isOpen) return;
-    await _stopRemoteWorker(_readerPid);
-    await _stopRemoteWorker(_writerPid);
-    endpoint = await _discoverEndpoint();
+    await _stopRemoteWorker(_readerPid, role: 'reader');
+    await _stopRemoteWorker(_writerPid, role: 'writer');
+    endpoint = resolvedEndpoint;
+    if (endpoint == null || endpoint!.isEmpty) {
+      throw StateError('Core did not report a CDC ACM endpoint');
+    }
+    await _verifyEndpoint(endpoint!);
     // The endpoint is derived only from a digits-only ConfigFS port number,
     // never from user input; nesting another shell quote here would turn its
     // quote characters into part of the filename in the worker shell.
@@ -31,18 +36,18 @@ class SerialEndpointService {
     // required for immediate byte delivery from the host (including data
     // that does not end in a newline) and prevents the device side from
     // echoing or transforming it.
-    await _root.runRootCommand(
-      'stty -F ${RootShellService.shellQuote(path)} raw -echo -opost',
-    );
+    await _root.runRootCommand('stty -F ${shellQuote(path)} raw -echo -opost');
     // ttyGS can return EIO before the Windows COM handle is opened. Keep the
     // same root process and retry the endpoint instead of reporting it closed.
     final reader = await _startWorker(
       _readerPid,
       'while :; do cat $path 2>/dev/null; sleep 0.2; done',
+      role: 'reader',
     );
     final writer = await _startWorker(
       _writerPid,
       'while :; do cat > $path 2>/dev/null; sleep 0.2; done',
+      role: 'writer',
     );
     _reader = reader;
     _writer = writer;
@@ -69,8 +74,8 @@ class SerialEndpointService {
     _reader = null;
     _writer = null;
     endpoint = null;
-    await _stopRemoteWorker(_readerPid);
-    await _stopRemoteWorker(_writerPid);
+    await _stopRemoteWorker(_readerPid, role: 'reader');
+    await _stopRemoteWorker(_writerPid, role: 'writer');
     if (reader != null) {
       await reader.stdin.close();
       reader.kill();
@@ -83,36 +88,39 @@ class SerialEndpointService {
 
   Future<Process> _startWorker(
     String pidFile,
-    String loop,
-  ) => _root.startRootProcess(
+    String loop, {
+    required String role,
+  }) => _root.startRootProcess(
     // A dedicated session makes the worker PID a process-group leader, so a
     // close can terminate its currently-blocked `cat` child as well.
-    'exec setsid sh -c ${RootShellService.shellQuote('echo \$\$ > $pidFile; exec sh -c ${RootShellService.shellQuote(loop)}')}',
+    'exec setsid env HYPERUSB_SERIAL_WORKER=${shellQuote(role)} '
+    'sh -c ${shellQuote('echo \$\$ > $pidFile; exec sh -c ${shellQuote(loop)}')}',
   );
 
-  Future<void> _stopRemoteWorker(String pidFile) async {
-    final quoted = RootShellService.shellQuote(pidFile);
+  Future<void> _stopRemoteWorker(String pidFile, {required String role}) async {
+    final quoted = shellQuote(pidFile);
+    final marker = shellQuote('HYPERUSB_SERIAL_WORKER=$role');
     await _root.runRootCommand(
-      'if [ -r $quoted ]; then p=\$(cat $quoted); case \$p in *[!0-9]*|\'\') ;; *) kill -TERM -- -\$p 2>/dev/null || kill -TERM \$p 2>/dev/null || true ;; esac; fi; rm -f $quoted',
+      'if [ -r $quoted ]; then '
+      'p=\$(cat $quoted); '
+      'case \$p in *[!0-9]*|\'\') ;; *) '
+      'if [ -r /proc/\$p/environ ] && '
+      "tr '\\000' '\\n' < /proc/\$p/environ | grep -Fqx $marker; then "
+      'kill -TERM -- -\$p 2>/dev/null || kill -TERM \$p 2>/dev/null || true; '
+      'fi ;; esac; fi; rm -f $quoted',
     );
   }
 
-  Future<String> _discoverEndpoint() async {
-    const function = '/config/usb_gadget/hyperusb/functions/acm.hyperusb';
-    final port = (await _root.runRootCommand(
-      'test -r $function/port_num && cat $function/port_num',
-    )).trim();
-    if (!RegExp(r'^\d+$').hasMatch(port)) {
-      throw StateError('CDC ACM port_num is unavailable');
+  Future<void> _verifyEndpoint(String path) async {
+    if (!RegExp(r'^/dev/ttyGS\d+$').hasMatch(path)) {
+      throw ArgumentError.value(path, 'endpoint', 'must be a ttyGS endpoint');
     }
-    final path = '/dev/ttyGS$port';
     final exists = (await _root.runRootCommand(
-      'test -c ${RootShellService.shellQuote(path)} && echo ok || true',
+      'test -c ${shellQuote(path)} && echo ok || true',
     )).trim();
     if (exists != 'ok') {
       throw StateError('CDC ACM endpoint is unavailable: $path');
     }
-    return path;
   }
 
   void _clearReader() => _reader = null;

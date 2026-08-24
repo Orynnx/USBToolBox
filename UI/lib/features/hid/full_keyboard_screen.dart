@@ -23,7 +23,9 @@ class FullKeyboardScreen extends StatefulWidget {
 }
 
 class _FullKeyboardScreenState extends State<FullKeyboardScreen> {
-  KeyboardService get _service => widget.service ?? KeyboardService.instance;
+  late final KeyboardService _service =
+      widget.service ??
+      (throw StateError('Keyboard runtime is not configured'));
 
   @override
   void initState() {

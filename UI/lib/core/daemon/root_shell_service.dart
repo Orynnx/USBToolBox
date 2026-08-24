@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import '../usb/application/ports/manager_runtime_ports.dart';
 
 enum RootState {
   unknown,
@@ -36,7 +37,7 @@ class _QueuedCommand {
 /// 采用常驻持久化 `su` 会话（Long-lived Root Shell）设计：
 /// 仅在首次启动或会话断开时拉起 `su` 进程，后续命令通过标准 I/O 管道异步调度，
 /// 消除每次执行命令反复 fork 进程和重复鉴权的性能开销。
-class RootShellService {
+class RootShellService implements ShellPort {
   /// 默认的应用级 Root 会话。所有未显式注入依赖的功能共用这一条
   /// 常驻 `su` 进程，避免页面之间重复鉴权、重复创建命令队列。
   static final shared = RootShellService();
@@ -45,6 +46,15 @@ class RootShellService {
 
   static String shellQuote(String value) =>
       "'${value.replaceAll("'", "'\"'\"'")}'";
+
+  /// Frames a command so the completion marker always starts on a new line.
+  /// A root command is allowed to end with `printf %s`, so relying on its
+  /// output to contain a trailing newline would merge the marker into data and
+  /// make the queue wait until timeout.
+  static String frameCommand(String command, String marker) =>
+      '(\n$command\n) 2>&1\n'
+      'hyperusb_exit_code=\$?\n'
+      "printf '\\n%s%s\\n' ${shellQuote(marker)} \"\$hyperusb_exit_code\"";
 
   Process? _persistentShell;
   StreamSubscription<String>? _stdoutSub;
@@ -55,8 +65,13 @@ class RootShellService {
   /// 当前正在执行命令的缓冲区与标记
   StringBuffer? _currentOutput;
   String? _currentMarker;
+  String? _currentCommand;
   Completer<String>? _currentCompleter;
   Timer? _currentTimer;
+
+  /// Read-only diagnostic for an attached debugger. It is never used to make
+  /// lifecycle decisions or persisted outside the process.
+  String? get debugCurrentCommand => _currentCommand;
 
   /// 检查 Root 可用性（若已建立健康会话且未指定 force，则直接复用缓存状态）
   Future<bool> probeRoot({
@@ -100,26 +115,29 @@ class RootShellService {
       return _persistentShell;
     }
 
+    Process? process;
     try {
-      final process = await Process.start('su', []).timeout(timeout);
-      _persistentShell = process;
+      final started = await Process.start('su', []).timeout(timeout);
+      process = started;
+      _persistentShell = started;
 
       // 监听标准输出并按行切分
-      _stdoutSub = process.stdout
+      _stdoutSub = started.stdout
           .transform(utf8.decoder)
           .transform(const LineSplitter())
           .listen(
-            _onStdoutLine,
+            (line) => _onStdoutLine(started, line),
             onError: (Object error) {
               _handleShellError(
+                started,
                 RootShellException('shell_stream_error', '$error'),
               );
             },
-            onDone: _onShellDone,
+            onDone: () => _onShellDone(started),
           );
 
       // 监听异常退出
-      process.exitCode.then((_) => _onShellDone());
+      started.exitCode.then((_) => _onShellDone(started));
 
       // 发送一次 handshake 验证提权 uid
       final token = 'handshake_${_tokenCounter++}';
@@ -128,44 +146,50 @@ class RootShellService {
 
       _currentCompleter = completer;
       _currentMarker = marker;
+      _currentCommand = '<root-handshake>';
       _currentOutput = StringBuffer();
       _currentTimer = Timer(timeout, () {
         if (!completer.isCompleted) {
           completer.completeError(
             RootShellException('root_timeout', 'Root authorization timed out.'),
           );
-          _cleanupShell();
+          _cleanupShell(expected: started);
         }
       });
 
-      process.stdin.writeln('id');
-      process.stdin.writeln('echo "$marker\$?"');
-      await process.stdin.flush();
+      started.stdin.writeln(frameCommand('id', marker));
+      await started.stdin.flush();
 
       final result = await completer.future;
       if (result.contains('uid=0')) {
         state = RootState.available;
-        return process;
+        return started;
       } else {
-        _cleanupShell();
+        _cleanupShell(expected: started);
         return null;
       }
     } catch (_) {
-      _cleanupShell();
+      if (process != null) _cleanupShell(expected: process);
       rethrow;
     }
   }
 
-  void _onStdoutLine(String line) {
+  void _onStdoutLine(Process process, String line) {
+    // stdout/exit callbacks can arrive after a replacement shell has already
+    // been installed. Never let an old process complete the new process's
+    // command or clear its protocol marker.
+    if (!identical(_persistentShell, process)) return;
     if (_currentMarker != null && line.startsWith(_currentMarker!)) {
       final exitCodeStr = line.substring(_currentMarker!.length).trim();
       final exitCode = int.tryParse(exitCodeStr) ?? -1;
       final output = _currentOutput?.toString() ?? '';
 
       _currentTimer?.cancel();
+      _currentTimer = null;
       final comp = _currentCompleter;
       _currentCompleter = null;
       _currentMarker = null;
+      _currentCommand = null;
       _currentOutput = null;
 
       if (comp != null && !comp.isCompleted) {
@@ -191,37 +215,55 @@ class RootShellService {
     }
   }
 
-  void _onShellDone() {
-    _cleanupShell();
+  void _onShellDone(Process process) {
+    if (!identical(_persistentShell, process)) return;
+    final completer = _currentCompleter;
+    _clearCurrentCommand();
+    _cleanupShell(expected: process);
+    if (completer != null && !completer.isCompleted) {
+      completer.completeError(
+        RootShellException('shell_exited', 'The root shell exited.'),
+      );
+    }
     if (state == RootState.available) {
       state = RootState.unknown;
     }
   }
 
-  void _handleShellError(RootShellException error) {
-    _cleanupShell();
+  void _handleShellError(Process process, RootShellException error) {
+    if (!identical(_persistentShell, process)) return;
     final comp = _currentCompleter;
-    _currentCompleter = null;
-    _currentMarker = null;
-    _currentOutput = null;
+    _clearCurrentCommand();
+    _cleanupShell(expected: process);
     if (comp != null && !comp.isCompleted) {
       comp.completeError(error);
     }
   }
 
-  void _cleanupShell() {
+  void _clearCurrentCommand() {
     _currentTimer?.cancel();
     _currentTimer = null;
+    _currentCompleter = null;
+    _currentMarker = null;
+    _currentCommand = null;
+    _currentOutput = null;
+  }
+
+  void _cleanupShell({Process? expected}) {
+    final shell = _persistentShell;
+    if (expected != null && !identical(shell, expected)) return;
+    _clearCurrentCommand();
     _stdoutSub?.cancel();
     _stdoutSub = null;
     try {
-      _persistentShell?.stdin.close();
-      _persistentShell?.kill();
+      shell?.stdin.close();
+      shell?.kill();
     } catch (_) {}
     _persistentShell = null;
   }
 
   /// 执行单条 Root 命令（通过持久会话队列异步执行）
+  @override
   Future<String> runRootCommand(
     String command, {
     Duration timeout = const Duration(seconds: 15),
@@ -257,20 +299,18 @@ class RootShellService {
 
         _currentCompleter = item.completer;
         _currentMarker = marker;
+        _currentCommand = item.command;
         _currentOutput = StringBuffer();
         _currentTimer = Timer(item.timeout, () {
           if (!item.completer.isCompleted) {
             item.completer.completeError(
               RootShellException('root_timeout', 'Root command timed out.'),
             );
-            _cleanupShell();
+            _cleanupShell(expected: shell);
           }
         });
 
-        shell.stdin.writeln('(');
-        shell.stdin.writeln(item.command);
-        shell.stdin.writeln(') 2>&1');
-        shell.stdin.writeln('echo "$marker\$?"');
+        shell.stdin.writeln(frameCommand(item.command, marker));
         await shell.stdin.flush();
 
         await item.completer.future;
@@ -289,6 +329,7 @@ class RootShellService {
   }
 
   /// 启动独立的长生命周期子进程
+  @override
   Future<Process> startRootProcess(String command) async {
     if (!await probeRoot()) {
       throw RootShellException(

@@ -1,58 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hyperusb_ui/core/daemon/core_client.dart';
-import 'package:hyperusb_ui/core/daemon/core_deployment_service.dart';
-import 'package:hyperusb_ui/core/daemon/root_shell_service.dart';
-import 'package:hyperusb_ui/core/usb/usb_session_service.dart';
-import 'package:hyperusb_ui/features/disk/models/virtual_disk.dart';
-import 'package:hyperusb_ui/features/disk/services/disk_storage_service.dart';
+import 'package:hyperusb_ui/core/daemon/bootstrap_service.dart';
 import 'package:hyperusb_ui/features/home/main_screen.dart';
 import 'package:hyperusb_ui/l10n/app_localizations.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-class FakeRootShellService extends RootShellService {
-  final List<String> executedCommands = [];
-  String statusPayload =
-      'OK {"state":"active","storageLuns":["/data/test.img"],"keyboard":true,"serial":true,"uvc":true}\n';
-
-  @override
-  Future<String> runRootCommand(
-    String command, {
-    Duration timeout = const Duration(seconds: 10),
-  }) async {
-    executedCommands.add(command);
-    if (command.contains('STATUS')) {
-      return statusPayload;
-    }
-    if (command.contains('SET')) {
-      return 'OK\n';
-    }
-    if (command.contains('PING')) {
-      return 'OK\n';
-    }
-    return '';
-  }
-}
-
-class FakeDiskStorageService extends DiskStorageService {
-  @override
-  Future<List<VirtualDisk>> load() async {
-    return [
-      const VirtualDisk(
-        id: 'disk-1',
-        name: 'FlashDisk',
-        imagePath: '/data/test.img',
-        sizeBytes: 1024 * 1024,
-        type: VirtualDiskType.disk,
-        desiredEnabled: true,
-        readOnly: false,
-        removable: true,
-        enableFua: true,
-        ownership: DiskBackingOwnership.managedCopy,
-      ),
-    ];
-  }
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,18 +13,24 @@ void main() {
     tester,
   ) async {
     SharedPreferences.setMockInitialValues({});
-    final fakeRoot = FakeRootShellService();
-    final client = CoreClient(fakeRoot);
-    final deployment = CoreDeploymentService(fakeRoot, client);
-    final session = UsbSessionService(fakeRoot, deployment, client);
-    final disks = FakeDiskStorageService();
-
     await tester.pumpWidget(
       MaterialApp(
         locale: const Locale('zh'),
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: MainScreen(client: client, session: session, disks: disks),
+        home: MainScreen(
+          initialBootstrap: BootstrapResult(
+            rootGranted: true,
+            coreReady: true,
+            coreStatus: CoreStatus(
+              active: true,
+              storageLuns: const ['/data/test.img'],
+              keyboard: true,
+              serial: true,
+              uvc: true,
+            ),
+          ),
+        ),
       ),
     );
 
@@ -92,20 +50,24 @@ void main() {
     tester,
   ) async {
     SharedPreferences.setMockInitialValues({});
-    final fakeRoot = FakeRootShellService();
-    fakeRoot.statusPayload =
-        'OK {"state":"android","storageLuns":[],"keyboard":false,"serial":false,"uvc":false}\n';
-    final client = CoreClient(fakeRoot);
-    final deployment = CoreDeploymentService(fakeRoot, client);
-    final session = UsbSessionService(fakeRoot, deployment, client);
-    final disks = FakeDiskStorageService();
-
     await tester.pumpWidget(
       MaterialApp(
         locale: const Locale('zh'),
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
-        home: MainScreen(client: client, session: session, disks: disks),
+        home: MainScreen(
+          initialBootstrap: BootstrapResult(
+            rootGranted: true,
+            coreReady: true,
+            coreStatus: CoreStatus(
+              active: false,
+              storageLuns: const [],
+              keyboard: false,
+              serial: false,
+              uvc: false,
+            ),
+          ),
+        ),
       ),
     );
 

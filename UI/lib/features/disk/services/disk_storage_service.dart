@@ -2,12 +2,14 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../models/virtual_disk.dart';
+import '../../../core/usb/domain/virtual_disk.dart';
+import '../../../core/usb/application/ports/disk_registry.dart';
 
-class DiskStorageService {
+class DiskStorageService implements DiskRegistry {
   static const _key = 'hyperusb.virtual_disks.v1';
   final List<String> loadWarnings = [];
 
+  @override
   Future<List<VirtualDisk>> load() async {
     loadWarnings.clear();
     final raw = (await SharedPreferences.getInstance()).getString(_key);
@@ -36,6 +38,7 @@ class DiskStorageService {
     }
   }
 
+  @override
   Future<void> save(List<VirtualDisk> disks) async =>
       (await SharedPreferences.getInstance()).setString(
         _key,

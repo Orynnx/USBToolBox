@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'root_shell_service.dart';
+import '../usb/application/ports/manager_runtime_ports.dart';
 
 enum CoreErrorCode {
   invalidCommand,
@@ -16,6 +17,9 @@ enum CoreErrorCode {
   bootDisabled,
   applyFailed,
   restoreFailed,
+  requestConflict,
+  staleRevision,
+  unsupportedMethod,
   internalError,
   unavailable,
   timeout,
@@ -38,9 +42,13 @@ class CoreStatus {
     required this.serial,
     required this.uvc,
     this.instanceId,
+    this.generation,
+    this.endpoints = const CoreEndpointStatus(),
     this.network,
   });
   final String? instanceId;
+  final int? generation;
+  final CoreEndpointStatus endpoints;
   final bool active;
   final List<String> storageLuns;
   final bool keyboard;
@@ -49,6 +57,12 @@ class CoreStatus {
   final CoreNetworkStatus? network;
   factory CoreStatus.fromJson(Map<String, dynamic> json) => CoreStatus(
     instanceId: json['instanceId'] as String?,
+    generation: (json['generation'] as num?)?.toInt(),
+    endpoints: json['endpoints'] is Map
+        ? CoreEndpointStatus.fromJson(
+            Map<String, dynamic>.from(json['endpoints'] as Map),
+          )
+        : const CoreEndpointStatus(),
     active: json['state'] == 'active',
     storageLuns: ((json['storageLuns'] as List?) ?? const [])
         .map((v) {
@@ -68,6 +82,28 @@ class CoreStatus {
   );
 }
 
+class CoreEndpointStatus {
+  const CoreEndpointStatus({
+    this.hidEndpoint,
+    this.serialEndpoint,
+    this.uvcSocketPath,
+    this.ncmIfname,
+  });
+
+  final String? hidEndpoint;
+  final String? serialEndpoint;
+  final String? uvcSocketPath;
+  final String? ncmIfname;
+
+  factory CoreEndpointStatus.fromJson(Map<String, dynamic> json) =>
+      CoreEndpointStatus(
+        hidEndpoint: json['hidEndpoint'] as String?,
+        serialEndpoint: json['serialEndpoint'] as String?,
+        uvcSocketPath: json['uvcSocketPath'] as String?,
+        ncmIfname: json['ncmIfname'] as String?,
+      );
+}
+
 class CoreImageProbe {
   const CoreImageProbe({required this.path, required this.sizeBytes});
 
@@ -78,6 +114,38 @@ class CoreImageProbe {
     path: json['path'] as String,
     sizeBytes: (json['sizeBytes'] as num).toInt(),
   );
+}
+
+class CoreHidJobStatus {
+  const CoreHidJobStatus({
+    required this.jobId,
+    required this.state,
+    required this.completed,
+    required this.total,
+    this.error,
+  });
+
+  final String jobId;
+  final String state;
+  final int completed;
+  final int total;
+  final String? error;
+
+  bool get isTerminal => const {
+    'completed',
+    'cancelled',
+    'failed',
+    'session_invalidated',
+  }.contains(state);
+
+  factory CoreHidJobStatus.fromJson(Map<String, dynamic> json) =>
+      CoreHidJobStatus(
+        jobId: json['jobId'] as String? ?? '',
+        state: json['state'] as String? ?? 'unknown',
+        completed: (json['completed'] as num?)?.toInt() ?? 0,
+        total: (json['total'] as num?)?.toInt() ?? 0,
+        error: json['error'] as String?,
+      );
 }
 
 class CoreNetworkStatus {
@@ -104,104 +172,222 @@ class CoreNetworkStatus {
       );
 }
 
-class CoreClient {
+class CoreClient implements CorePort {
   CoreClient(this._root);
   final RootShellService _root;
   static final shared = CoreClient(RootShellService.shared);
   static const socketPath = '/data/adb/usb_sub/usb.sock';
 
-  Future<void> ping() async => _send('PING');
+  Future<void> ping({Duration timeout = const Duration(seconds: 2)}) async {
+    await _sendV2({
+      'v': 2,
+      'id': 'hello-${DateTime.now().microsecondsSinceEpoch}',
+      'method': 'hello',
+      'params': const <String, Object?>{},
+    }, timeout: timeout);
+  }
 
-  /// 一次请求多组 Boot 键。批量命令把原本每个字符一次的 Unix Socket
-  /// 往返收敛为一次，同时仍由 Core 保持每组按键之间的间隔。
-  Future<void> sendBootKeyBatch(
-    List<String> chords, {
-    required int intervalMs,
+  /// Applies one Manager-owned immutable configuration snapshot through the
+  /// v2 protocol. A retry must retain the exact requestId so Core can return
+  /// its cached result rather than repeat a USB lifecycle transition.
+  Future<CoreStatus> applyV2({
+    required String managerInstanceId,
+    required String requestId,
+    required int revision,
+    required String configPath,
+    bool reconcile = false,
   }) async {
-    if (chords.isEmpty) return;
-    if (intervalMs < 0 || intervalMs > 1000) {
-      throw ArgumentError.value(intervalMs, 'intervalMs', 'must be 0..1000');
-    }
-    if (chords.any((chord) => chord.isEmpty || chord.contains('|'))) {
-      throw ArgumentError.value(chords, 'chords', 'contains an invalid chord');
-    }
-    await _send('BOOT_BATCH $intervalMs ${chords.join('|')}');
-  }
-
-  Future<void> setConfig(String path) async {
-    try {
-      await _send('SET $path');
-    } on CoreException catch (error) {
-      if (error.code != CoreErrorCode.unavailable) rethrow;
-      // A USB role change can close the calling shell transport after Core
-      // commits the snapshot but before its OK reaches the client. SET is
-      // declarative and idempotent, so the same SET safely verifies the result.
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      await _send('SET $path');
-    }
-  }
-
-  Future<CoreNetworkStatus> getNetworkStatus() async {
-    final response = await _send('NET_STATUS');
-    try {
-      return CoreNetworkStatus.fromJson(
-        jsonDecode(response) as Map<String, dynamic>,
-      );
-    } catch (_) {
+    final response = await _sendV2({
+      'v': 2,
+      'id': requestId,
+      'method': reconcile ? 'reconcile' : 'apply',
+      'params': {
+        'managerInstanceId': managerInstanceId,
+        'requestId': requestId,
+        'revision': revision,
+        'configPath': configPath,
+      },
+    });
+    final result = response['result'];
+    if (result is! Map) {
       throw CoreException(
         CoreErrorCode.unknown,
-        'Core returned an invalid NET_STATUS payload.',
+        'Core v2 apply response does not contain a status snapshot.',
       );
     }
+    return CoreStatus.fromJson(Map<String, dynamic>.from(result));
   }
 
-  Future<CoreImageProbe> probeImage(String path) async {
+  @override
+  Future<CoreStatus> getStatusV2({
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final response = await _sendV2({
+      'v': 2,
+      'id': 'status-${DateTime.now().microsecondsSinceEpoch}',
+      'method': 'status',
+      'params': const <String, Object?>{},
+    }, timeout: timeout);
+    final result = response['result'];
+    if (result is! Map) {
+      throw CoreException(
+        CoreErrorCode.unknown,
+        'Core v2 status response does not contain a snapshot.',
+      );
+    }
+    return CoreStatus.fromJson(Map<String, dynamic>.from(result));
+  }
+
+  @override
+  Future<String> startHidBatchV2({
+    required String coreInstanceId,
+    required int generation,
+    required List<String> strokes,
+    required int intervalMs,
+  }) async {
+    if (coreInstanceId.isEmpty || generation < 0) {
+      throw ArgumentError('A current Core session token is required.');
+    }
+    if (strokes.isEmpty ||
+        strokes.length > 128 ||
+        intervalMs < 0 ||
+        intervalMs > 1000) {
+      throw ArgumentError('Invalid HID job parameters.');
+    }
+    final id = 'hid-${DateTime.now().microsecondsSinceEpoch}';
+    final response = await _sendV2({
+      'v': 2,
+      'id': id,
+      'method': 'job.start',
+      'params': {
+        'type': 'hid_batch',
+        'sessionToken': {
+          'coreInstanceId': coreInstanceId,
+          'generation': generation,
+        },
+        'strokes': strokes,
+        'intervalMs': intervalMs,
+      },
+    });
+    final result = response['result'];
+    final jobId = result is Map ? result['jobId'] as String? : null;
+    if (jobId == null || jobId.isEmpty) {
+      throw CoreException(
+        CoreErrorCode.unknown,
+        'Core did not return a HID job id.',
+      );
+    }
+    return jobId;
+  }
+
+  @override
+  Future<CoreHidJobStatus> getHidJobStatusV2(String jobId) async {
+    final response = await _sendV2({
+      'v': 2,
+      'id': 'hid-status-${DateTime.now().microsecondsSinceEpoch}',
+      'method': 'job.status',
+      'params': {'jobId': jobId},
+    });
+    return _hidJobResult(response);
+  }
+
+  @override
+  Future<CoreHidJobStatus> cancelHidJobV2(String jobId) async {
+    final response = await _sendV2({
+      'v': 2,
+      'id': 'hid-cancel-${DateTime.now().microsecondsSinceEpoch}',
+      'method': 'job.cancel',
+      'params': {'jobId': jobId},
+    });
+    return _hidJobResult(response);
+  }
+
+  CoreHidJobStatus _hidJobResult(Map<String, dynamic> response) {
+    final result = response['result'];
+    if (result is! Map) {
+      throw CoreException(
+        CoreErrorCode.unknown,
+        'Core returned an invalid HID job result.',
+      );
+    }
+    return CoreHidJobStatus.fromJson(Map<String, dynamic>.from(result));
+  }
+
+  @override
+  Future<CoreImageProbe> probeImageV2(String path) async {
     if (!path.startsWith('/')) {
       throw ArgumentError.value(path, 'path', 'must be absolute');
     }
-    final response = await _send('PROBE_IMAGE $path');
-    try {
-      return CoreImageProbe.fromJson(
-        jsonDecode(response) as Map<String, dynamic>,
-      );
-    } catch (_) {
+    final response = await _sendV2({
+      'v': 2,
+      'id': 'probe-${DateTime.now().microsecondsSinceEpoch}',
+      'method': 'probe_image',
+      'params': {'path': path},
+    });
+    final result = response['result'];
+    if (result is! Map) {
       throw CoreException(
         CoreErrorCode.unknown,
-        'Core returned an invalid PROBE_IMAGE payload.',
+        'Core v2 probe_image response does not contain image metadata.',
       );
     }
+    return CoreImageProbe.fromJson(Map<String, dynamic>.from(result));
   }
 
-  Future<void> sendBootKey({
-    List<String> modifiers = const [],
-    String? key,
+  Future<Map<String, dynamic>> _sendV2(
+    Map<String, Object?> request, {
+    Duration timeout = const Duration(seconds: 22),
   }) async {
-    final String command;
-    if (key != null && key.isNotEmpty) {
-      command = modifiers.isEmpty
-          ? 'BOOT_KEY $key'
-          : 'BOOT_KEY ${modifiers.join(' ')} $key';
-    } else if (modifiers.isNotEmpty) {
-      command = 'BOOT_KEY ${modifiers.join(' ')}';
-    } else {
-      throw ArgumentError('sendBootKey requires at least one modifier or key');
+    final raw = await _sendRaw(jsonEncode(request), timeout: timeout);
+    final line = raw
+        .split(RegExp(r'\r?\n'))
+        .map((value) => value.trim())
+        .firstWhere(
+          (value) => value.startsWith('{') && value.endsWith('}'),
+          orElse: () => '',
+        );
+    if (line.isEmpty) {
+      throw CoreException(
+        CoreErrorCode.unavailable,
+        'No valid v2 response from HyperUSB Core.',
+      );
     }
-    await _send(command);
-  }
-
-  Future<CoreStatus> getStatus() async {
-    final response = await _send('STATUS');
     try {
-      return CoreStatus.fromJson(jsonDecode(response) as Map<String, dynamic>);
+      final decoded = jsonDecode(line);
+      if (decoded is! Map) throw const FormatException('not an object');
+      final response = Map<String, dynamic>.from(decoded);
+      if (response['v'] != 2) throw const FormatException('unexpected version');
+      if (response['ok'] != true) {
+        final error = response['error'];
+        if (error is Map) {
+          final code = error['code']?.toString() ?? 'unknown';
+          throw _mapError(code, error['message']?.toString());
+        }
+        throw CoreException(
+          CoreErrorCode.unknown,
+          'Core v2 returned an error.',
+        );
+      }
+      return response;
+    } on CoreException {
+      rethrow;
     } catch (_) {
       throw CoreException(
         CoreErrorCode.unknown,
-        'Core returned an invalid STATUS payload.',
+        'Core returned an invalid v2 JSON payload.',
       );
     }
   }
 
-  Future<String> _send(String request) async {
+  Future<String> _sendRaw(String request, {required Duration timeout}) async {
+    if (timeout <= Duration.zero) {
+      throw CoreException(CoreErrorCode.timeout, 'Core request timed out.');
+    }
+    final responseTimeoutSeconds = (timeout.inMilliseconds / 1000).ceil().clamp(
+      1,
+      22,
+    );
+    final connectTimeoutSeconds = responseTimeoutSeconds.clamp(1, 10);
     final payload = RootShellService.shellQuote('$request\n');
     final socket = RootShellService.shellQuote(socketPath);
     final responsePrefix = RootShellService.shellQuote(
@@ -209,52 +395,32 @@ class CoreClient {
     );
     try {
       final output = await _root.runRootCommand(
-        // toybox nc's -q is a hard post-EOF deadline, not a half-close. A SET
-        // that rebuilds ConfigFS can legitimately take longer than one second.
+        // toybox nc's -q is a hard post-EOF deadline, not a half-close. An
+        // Apply that rebuilds ConfigFS can legitimately take longer than one second.
         // Keep nc alive, block on a private FIFO, then terminate it as soon as
         // Core writes the first complete response. This avoids thousands of
-        // 10ms file checks and sleep subprocesses during a slow SET.
+        // 10ms file checks and sleep subprocesses during a slow Apply.
         '''
 response_fifo=$responsePrefix\$\$
 rm -f "\$response_fifo"
 toybox mkfifo "\$response_fifo" || exit 1
-printf %s $payload | toybox nc -q 30 -w 10 -U $socket > "\$response_fifo" &
+printf %s $payload | toybox nc -q 30 -w $connectTimeoutSeconds -U $socket > "\$response_fifo" &
 client_pid=\$!
-response=\$(toybox timeout 22 head -n 1 "\$response_fifo" 2>/dev/null || true)
+response=\$(toybox timeout $responseTimeoutSeconds head -n 1 "\$response_fifo" 2>/dev/null || true)
 kill "\$client_pid" 2>/dev/null || true
 wait "\$client_pid" 2>/dev/null || true
 rm -f "\$response_fifo"
 printf '%s\n' "\$response"
 ''',
-        timeout: const Duration(seconds: 25),
+        timeout: timeout + const Duration(seconds: 3),
       );
-      // Magisk/su implementations may print a notice before the command's
-      // stdout. Some toybox/netcat combinations also append ERR invalid_command
-      // after the real response. Select the first line that actually belongs
-      // to the Core protocol and ignore unrelated shell output.
-      final line = output
-          .split(RegExp(r'\r?\n'))
-          .map((value) => value.trim())
-          .firstWhere(
-            (value) =>
-                value == 'OK' ||
-                value.startsWith('OK ') ||
-                value.startsWith('ERR '),
-            orElse: () => '',
-          );
-      if (line == 'OK') return '';
-      if (line.startsWith('OK ')) return line.substring(3);
-      if (line.startsWith('ERR ')) throw _mapError(line.substring(4).trim());
-      throw CoreException(
-        CoreErrorCode.unavailable,
-        'No valid response from HyperUSB Core.',
-      );
+      return output;
     } on RootShellException catch (error) {
       throw CoreException(CoreErrorCode.unavailable, error.message);
     }
   }
 
-  CoreException _mapError(String value) {
+  CoreException _mapError(String value, [String? message]) {
     const map = {
       'invalid_command': CoreErrorCode.invalidCommand,
       'invalid_config_path': CoreErrorCode.invalidConfigPath,
@@ -270,8 +436,11 @@ printf '%s\n' "\$response"
       'boot_disabled': CoreErrorCode.bootDisabled,
       'apply_failed': CoreErrorCode.applyFailed,
       'restore_failed': CoreErrorCode.restoreFailed,
+      'request_conflict': CoreErrorCode.requestConflict,
+      'stale_revision': CoreErrorCode.staleRevision,
+      'unsupported_method': CoreErrorCode.unsupportedMethod,
       'internal_error': CoreErrorCode.internalError,
     };
-    return CoreException(map[value] ?? CoreErrorCode.unknown, value);
+    return CoreException(map[value] ?? CoreErrorCode.unknown, message ?? value);
   }
 }

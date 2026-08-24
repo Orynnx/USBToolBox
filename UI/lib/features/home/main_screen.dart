@@ -4,14 +4,15 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../../core/daemon/bootstrap_service.dart';
-import '../../core/daemon/core_client.dart';
-import '../../core/usb/usb_session_service.dart';
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/app/app_dependencies.dart';
+import '../../core/app/app_services_scope.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../../theme/app_theme.dart';
 import '../cam/cam_screen.dart';
 import '../disk/disk_screen.dart';
-import '../disk/services/disk_storage_service.dart';
 import '../hid/hid_screen.dart';
 import '../net/net_screen.dart';
 import '../serial/serial_screen.dart';
@@ -21,78 +22,74 @@ import 'device_page.dart';
 ///
 /// 汇总展示 HyperUSB 总控制器运行状态、5 种虚拟子设备（磁盘、HID 键盘、虚拟网卡、UVC 摄像头、虚拟串口）的快速入口及运行环境信息。
 class MainScreen extends StatefulWidget {
-  const MainScreen({
-    super.key,
-    this.client,
-    this.session,
-    this.disks,
-    this.initialBootstrap,
-  });
+  const MainScreen({super.key, this.initialBootstrap, this.usb});
 
-  final CoreClient? client;
-  final UsbSessionService? session;
-  final DiskStorageService? disks;
   final BootstrapResult? initialBootstrap;
+  final UsbOrchestrator? usb;
 
   @override
   State<MainScreen> createState() => _MainScreenState();
 }
 
 class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
-  late final CoreClient _client;
-  late final UsbSessionService _session;
-  late final DiskStorageService _disks;
-  StreamSubscription<UsbRuntimeSnapshot>? _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
 
-  /// HyperUSB 核心服务总运行状态（true: 运行中, false: 已停止）
-  bool _running = false;
-  bool _coreConnected = false;
+  UsbSystemState? _systemState;
   bool _isOperating = false;
 
-  /// 各子设备的启用激活状态映射表
-  final _enabled = <String, bool>{
-    'disk': false, // 虚拟磁盘
-    'hid': false, // 虚拟 HID (键盘)
-    'net': false, // 虚拟网络适配器
-    'cam': false, // 虚拟 UVC 摄像头
-    'serial': false, // 虚拟串口
-  };
+  bool get _isRunning =>
+      _systemState?.health == UsbSystemHealth.ready ||
+      (_systemState == null &&
+          widget.initialBootstrap?.coreStatus?.active == true);
+
+  bool get _isCoreConnected =>
+      _systemState?.observed.coreConnected ??
+      (widget.initialBootstrap?.coreReady == true);
+
+  bool get _diskActive =>
+      _systemState?.applied?.target.enabledDiskIds.isNotEmpty ??
+      (_systemState == null &&
+          (widget.initialBootstrap?.coreStatus?.storageLuns.isNotEmpty ??
+              false));
+  bool get _hidActive =>
+      _systemState?.applied?.target.keyboardEnabled ??
+      (_systemState == null &&
+          widget.initialBootstrap?.coreStatus?.keyboard == true);
+  bool get _netActive =>
+      _systemState?.applied?.target.ncmEnabled ??
+      (_systemState == null &&
+          widget.initialBootstrap?.networkStatus?.enabled == true);
+  bool get _camActive =>
+      _systemState?.applied?.target.uvcEnabled ??
+      (_systemState == null &&
+          widget.initialBootstrap?.coreStatus?.uvc == true);
+  bool get _serialActive =>
+      _systemState?.applied?.target.serialEnabled ??
+      (_systemState == null &&
+          widget.initialBootstrap?.coreStatus?.serial == true);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _client = widget.client ?? CoreClient.shared;
-    _session = widget.session ?? UsbSessionService.instance;
-    _disks = widget.disks ?? DiskStorageService();
-
-    if (identical(_client, CoreClient.shared)) {
-      _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen(
-        _applyRuntimeSnapshot,
-      );
-    }
-
-    final init = widget.initialBootstrap;
-    if (init != null && init.coreReady && init.coreStatus != null) {
-      final status = init.coreStatus!;
-      final network = init.networkStatus;
-      _coreConnected = true;
-      _running = status.active;
-      _enabled['disk'] = status.active && status.storageLuns.isNotEmpty;
-      _enabled['hid'] = status.active && status.keyboard;
-      _enabled['serial'] = status.active && status.serial;
-      _enabled['cam'] = status.active && status.uvc;
-      _enabled['net'] = network?.enabled ?? false;
-    } else {
-      _refreshStatus();
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+      _usbSubscription = usb.states.listen(_applyUsbState);
+      return;
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _runtimeSubscription?.cancel();
+    _usbSubscription?.cancel();
     super.dispose();
+  }
+
+  void _applyUsbState(UsbSystemState state) {
+    if (!mounted) return;
+    setState(() => _systemState = state);
   }
 
   @override
@@ -103,81 +100,20 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshStatus() async {
-    if (identical(_client, CoreClient.shared)) {
-      await UsbRuntimeCoordinator.shared.refresh();
-      return;
-    }
-    try {
-      final status = await _client.getStatus();
-      final network = status.network ?? await _client.getNetworkStatus();
-      if (!mounted) return;
-      setState(() {
-        _coreConnected = true;
-        _running = status.active;
-        _enabled['disk'] = status.active && status.storageLuns.isNotEmpty;
-        _enabled['hid'] = status.active && status.keyboard;
-        _enabled['serial'] = status.active && status.serial;
-        _enabled['cam'] = status.active && status.uvc;
-        _enabled['net'] = network.enabled;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _coreConnected = false;
-        _running = false;
-        _enabled['disk'] = false;
-        _enabled['hid'] = false;
-        _enabled['serial'] = false;
-        _enabled['cam'] = false;
-        _enabled['net'] = false;
-      });
-    }
-  }
-
-  void _applyRuntimeSnapshot(UsbRuntimeSnapshot snapshot) {
-    if (!mounted) return;
-    final status = snapshot.core;
-    setState(() {
-      _coreConnected = snapshot.connected;
-      _running = snapshot.connected && status.active;
-      _enabled['disk'] = _running && status.storageLuns.isNotEmpty;
-      _enabled['hid'] = _running && status.keyboard;
-      _enabled['serial'] = _running && status.serial;
-      _enabled['cam'] = _running && status.uvc;
-      _enabled['net'] = snapshot.connected && snapshot.network.enabled;
-    });
+    final usb = widget.usb;
+    if (usb != null) await usb.dispatch(const ReconcileUsb());
   }
 
   Future<void> _toggleMaster() async {
     if (_isOperating) return;
     setState(() => _isOperating = true);
     try {
-      if (_running) {
-        final status = await _session.stopAll();
-        if (!mounted) return;
-        setState(() {
-          _coreConnected = true;
-          _running = status.active;
-          _enabled['disk'] = false;
-          _enabled['hid'] = false;
-          _enabled['serial'] = false;
-          _enabled['cam'] = false;
-          _enabled['net'] = false;
-        });
-      } else {
-        final disks = await _disks.load();
-        final status = await _session.apply(disks);
-        if (!mounted) return;
-        setState(() {
-          _coreConnected = true;
-          _running = status.active;
-          _enabled['disk'] = status.active && status.storageLuns.isNotEmpty;
-          _enabled['hid'] = status.active && status.keyboard;
-          _enabled['serial'] = status.active && status.serial;
-          _enabled['cam'] = status.active && status.uvc;
-          _enabled['net'] = status.network?.enabled ?? false;
-        });
+      final usb = widget.usb;
+      if (usb != null) {
+        await usb.dispatch(SetMasterEnabled(!_isRunning));
+        return;
       }
+      throw StateError('USB control plane is not configured');
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -200,6 +136,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     if (mounted) {
       await _refreshStatus();
     }
+  }
+
+  T? _dependency<T>(T Function(AppDependencies dependencies) select) {
+    final dependencies = AppServicesScope.maybeOf(context);
+    return dependencies == null ? null : select(dependencies);
   }
 
   @override
@@ -233,7 +174,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     // 左侧：总控制器启停切换卡片
                     Expanded(
                       child: _ControllerCard(
-                        running: _running,
+                        running: _isRunning,
                         onTap: _toggleMaster,
                       ),
                     ),
@@ -247,8 +188,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                             child: _DeviceMini(
                               icon: Icons.storage_rounded,
                               title: l.text('virtualDisks'),
-                              active: _enabled['disk']!,
-                              onTap: () => _open(const DiskScreen()),
+                              active: _diskActive,
+                              onTap: () => _open(
+                                DiskScreen(
+                                  usb: widget.usb,
+                                  core: _dependency((it) => it.corePort),
+                                ),
+                              ),
                             ),
                           ),
                           const SizedBox(height: 8),
@@ -257,8 +203,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                             child: _DeviceMini(
                               icon: Icons.keyboard_rounded,
                               title: l.text('virtualHid'),
-                              active: _enabled['hid']!,
-                              onTap: () => _open(const HidScreen()),
+                              active: _hidActive,
+                              onTap: () => _open(
+                                HidScreen(
+                                  usb: widget.usb,
+                                  service: _dependency(
+                                    (it) => it.keyboardDataPlane,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                           const SizedBox(height: 8),
@@ -267,8 +220,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                             child: _DeviceMini(
                               icon: Icons.lan_rounded,
                               title: l.text('virtualNetwork'),
-                              active: _enabled['net']!,
-                              onTap: () => _open(const NetScreen()),
+                              active: _netActive,
+                              onTap: () => _open(
+                                NetScreen(
+                                  usb: widget.usb,
+                                  service: _dependency((it) => it.ncmRuntime),
+                                ),
+                              ),
                             ),
                           ),
                         ],
@@ -287,8 +245,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     child: _DeviceMini(
                       icon: Icons.videocam_rounded,
                       title: l.text('virtualWebcam'),
-                      active: _enabled['cam']!,
-                      onTap: () => _open(const CamScreen()),
+                      active: _camActive,
+                      onTap: () => _open(
+                        CamScreen(
+                          usb: widget.usb,
+                          service: _dependency((it) => it.uvcRuntime),
+                        ),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -297,8 +260,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     child: _DeviceMini(
                       icon: Icons.terminal_rounded,
                       title: l.text('virtualSerial'),
-                      active: _enabled['serial']!,
-                      onTap: () => _open(const SerialScreen()),
+                      active: _serialActive,
+                      onTap: () => _open(
+                        SerialScreen(
+                          usb: widget.usb,
+                          service: _dependency((it) => it.serialRuntime),
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -322,7 +290,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     // 控制器状态（运行中 / 已停止）
                     _InfoLine(
                       l.text('controllerState'),
-                      _running ? l.text('running') : l.text('stopped'),
+                      _isRunning ? l.text('running') : l.text('stopped'),
                     ),
                     // 运行操作系统平台（如 android, windows 等）
                     _InfoLine(l.text('platform'), Platform.operatingSystem),
@@ -334,7 +302,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     // 底层 Core 原生库集成状态
                     _InfoLine(
                       l.text('coreIntegration'),
-                      _coreConnected
+                      _isCoreConnected
                           ? l.text('connected')
                           : l.text('notConnected'),
                     ),

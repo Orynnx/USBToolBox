@@ -3,93 +3,91 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/daemon/core_client.dart';
-import '../../core/daemon/core_deployment_service.dart';
-import '../../core/usb/usb_session_service.dart';
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/application/ports/manager_runtime_ports.dart';
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../../theme/app_theme.dart';
 import '../home/device_page.dart';
-import 'models/virtual_disk.dart';
+import '../../core/usb/domain/virtual_disk.dart';
 import 'services/disk_storage_service.dart';
 import 'services/document_picker_service.dart';
 import 'widgets/disk_components.dart';
 
 /// User-owned backing files only; never scans /sdcard for disks.
 class DiskScreen extends StatefulWidget {
-  const DiskScreen({super.key});
+  const DiskScreen({super.key, this.usb, this.core});
+  final UsbOrchestrator? usb;
+  final CorePort? core;
   @override
   State<DiskScreen> createState() => _DiskScreenState();
 }
 
 class _DiskScreenState extends State<DiskScreen> {
   final _storage = DiskStorageService();
-  late final _client = CoreClient.shared;
-  late final _deployment = CoreDeploymentService.shared;
-  late final _session = UsbSessionService.instance;
   List<VirtualDisk> _disks = [];
   Set<String> _activePaths = const {};
-  StreamSubscription<UsbRuntimeSnapshot>? _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
   final Set<String> _operating = {};
   final Set<String> _removing = {};
   final Set<String> _unavailable = {};
   bool _importing = false;
 
+  CorePort get _core =>
+      widget.core ?? (throw StateError('Core read port is not configured'));
+
   @override
   void initState() {
     super.initState();
-    _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen(
-      _applyRuntimeSnapshot,
-    );
+    final usb = widget.usb;
+    if (usb != null) {
+      _usbSubscription = usb.states.listen(_applyUsbState);
+    }
     _load();
   }
 
   @override
   void dispose() {
-    _runtimeSubscription?.cancel();
+    _usbSubscription?.cancel();
     super.dispose();
+  }
+
+  void _applyUsbState(UsbSystemState state) {
+    if (!mounted) return;
+    final active = state.health == UsbSystemHealth.ready
+        ? _disks
+              .where(
+                (disk) =>
+                    state.desired.storage.enabledDiskIds.contains(disk.id),
+              )
+              .map((disk) => disk.imagePath)
+              .toSet()
+        : <String>{};
+    setState(() => _activePaths = active);
   }
 
   Future<void> _load() async {
     final value = await _storage.load();
     if (!mounted) return;
-    final runtime = UsbRuntimeCoordinator.shared.current;
     setState(() {
       _disks = value;
-      _activePaths = runtime?.connected == true && runtime!.core.active
-          ? runtime.core.storageLuns.toSet()
-          : const {};
+      _activePaths = const {};
     });
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+    }
     await _verifyLoadedDisks();
   }
 
-  void _applyRuntimeSnapshot(UsbRuntimeSnapshot snapshot) {
-    if (!mounted) return;
-    final active = snapshot.connected && snapshot.core.active
-        ? snapshot.core.storageLuns.toSet()
-        : <String>{};
-    setState(() {
-      _activePaths = active;
-      if (snapshot.coreRestarted) {
-        _disks = _disks
-            .map((disk) => disk.copyWith(desiredEnabled: false))
-            .toList(growable: false);
-      }
-    });
-    if (snapshot.coreRestarted) unawaited(_save());
-  }
-
   Future<void> _verifyLoadedDisks() async {
-    try {
-      await _deployment.ensureReady();
-    } catch (_) {
-      return;
-    }
+    if (widget.core == null) return;
     var changed = false;
     final verified = List<VirtualDisk>.from(_disks);
     for (final disk in verified) {
       try {
-        final probe = await _client.probeImage(disk.imagePath);
+        final probe = await _core.probeImageV2(disk.imagePath);
         final normalized = disk.copyWith(
           imagePath: probe.path,
           sizeBytes: probe.sizeBytes,
@@ -106,13 +104,6 @@ class _DiskScreenState extends State<DiskScreen> {
         if (error.code == CoreErrorCode.imageNotFound ||
             error.code == CoreErrorCode.imageNotFile) {
           _unavailable.add(disk.id);
-          if (disk.desiredEnabled) {
-            final index = verified.indexWhere((item) => item.id == disk.id);
-            if (index >= 0) {
-              verified[index] = disk.copyWith(desiredEnabled: false);
-              changed = true;
-            }
-          }
         }
       }
     }
@@ -152,60 +143,35 @@ class _DiskScreenState extends State<DiskScreen> {
   );
 
   Future<void> _toggle(VirtualDisk disk) async {
-    final previous = List<VirtualDisk>.from(_disks);
-    final previousActive = _activePaths;
-    final enable = !_activePaths.contains(disk.imagePath);
-    setState(() => _operating.add(disk.id));
-    try {
-      if (enable) {
-        final probe = await _client.probeImage(disk.imagePath);
-        _disks = _disks
-            .map(
-              (item) => item.id == disk.id
-                  ? item.copyWith(
-                      imagePath: probe.path,
-                      sizeBytes: probe.sizeBytes,
-                    )
-                  : item,
-            )
-            .toList();
-        _unavailable.remove(disk.id);
+    final usb = widget.usb;
+    if (usb != null) {
+      final enable = !_activePaths.contains(disk.imagePath);
+      setState(() => _operating.add(disk.id));
+      try {
+        if (enable) {
+          final probe = await _core.probeImageV2(disk.imagePath);
+          final index = _disks.indexWhere((item) => item.id == disk.id);
+          if (index >= 0) {
+            _disks[index] = disk.copyWith(
+              imagePath: probe.path,
+              sizeBytes: probe.sizeBytes,
+            );
+            await _save();
+          }
+        }
+        await usb.dispatch(SetDiskEnabled(diskId: disk.id, enabled: enable));
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(_errorText('usbOperationFailed', error))),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _operating.remove(disk.id));
       }
-      _disks = _disks
-          .map(
-            (item) => item.copyWith(
-              desiredEnabled: item.id == disk.id
-                  ? enable
-                  : _activePaths.contains(item.imagePath),
-            ),
-          )
-          .toList();
-      final status = await _session.apply(_disks);
-      _activePaths = status.active ? status.storageLuns.toSet() : const {};
-      _disks = _disks
-          .map(
-            (item) => item.copyWith(
-              desiredEnabled: status.storageLuns.contains(item.imagePath),
-            ),
-          )
-          .toList();
-      await _save();
-    } catch (error) {
-      _disks = previous;
-      _activePaths = previousActive;
-      if (error is CoreException &&
-          (error.code == CoreErrorCode.imageNotFound ||
-              error.code == CoreErrorCode.imageNotFile)) {
-        _unavailable.add(disk.id);
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(_errorText('usbOperationFailed', error))),
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _operating.remove(disk.id));
+      return;
     }
+    throw StateError('USB control plane is not configured');
   }
 
   Future<void> _handleDiskAction(VirtualDisk disk) async {
@@ -224,27 +190,17 @@ class _DiskScreenState extends State<DiskScreen> {
   }
 
   Future<void> _stopAll() async {
-    final previous = List<VirtualDisk>.from(_disks);
-    setState(() {
-      _operating.addAll(_disks.map((disk) => disk.id));
-      _disks = _disks
-          .map((disk) => disk.copyWith(desiredEnabled: false))
-          .toList();
-    });
-    try {
-      final status = await _session.apply(_disks);
-      _activePaths = status.active ? status.storageLuns.toSet() : const {};
-      await _save();
-    } catch (error) {
-      _disks = previous;
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(_errorText('usbOperationFailed', error))),
-        );
+    final usb = widget.usb;
+    if (usb != null) {
+      setState(() => _operating.addAll(_disks.map((disk) => disk.id)));
+      try {
+        await usb.dispatch(const ClearEnabledDisks());
+      } finally {
+        if (mounted) setState(() => _operating.clear());
       }
-    } finally {
-      if (mounted) setState(() => _operating.clear());
+      return;
     }
+    throw StateError('USB control plane is not configured');
   }
 
   Future<void> _saveItem(
@@ -253,8 +209,9 @@ class _DiskScreenState extends State<DiskScreen> {
     String? sourceUri,
     String? managedDocumentUri,
   }) async {
-    await _deployment.ensureReady();
-    final probe = await _client.probeImage(item.path);
+    final core =
+        widget.core ?? (throw StateError('Core read port is not configured'));
+    final probe = await core.probeImageV2(item.path);
     final disk = VirtualDisk(
       id: item.id,
       name: item.name,
@@ -265,7 +222,6 @@ class _DiskScreenState extends State<DiskScreen> {
       readOnly: item.accessMode == DiskAccessMode.readOnly,
       removable: item.removableMedia,
       enableFua: item.enableFua,
-      desiredEnabled: false,
       ownership: ownership,
       sizeBytes: probe.sizeBytes,
       sourceUri: sourceUri,
@@ -328,9 +284,8 @@ class _DiskScreenState extends State<DiskScreen> {
       CoreImageProbe? directProbe;
       Object? directError;
       if (directPath != null) {
-        await _deployment.ensureReady();
         try {
-          directProbe = await _client.probeImage(directPath);
+          directProbe = await _core.probeImageV2(directPath);
         } on CoreException catch (error) {
           directError = error;
           if (error.code != CoreErrorCode.imageNotFound &&
@@ -596,8 +551,7 @@ class _DiskScreenState extends State<DiskScreen> {
           } catch (error) {
             var backingMissing = false;
             try {
-              await _deployment.ensureReady();
-              await _client.probeImage(disk.imagePath);
+              await _core.probeImageV2(disk.imagePath);
             } on CoreException catch (probeError) {
               backingMissing =
                   probeError.code == CoreErrorCode.imageNotFound ||

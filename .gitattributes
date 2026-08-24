@@ -1,0 +1,4 @@
+# Keep packaged POSIX scripts executable by Android shells and independent of
+# the line-ending choice of the Windows checkout that produced the APK.
+UI/assets/ncm/ncm_runtime.sh text eol=lf
+

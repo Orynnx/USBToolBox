@@ -1,9 +1,67 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
+import 'package:hyperusb_ui/core/daemon/core_client.dart';
+import 'package:hyperusb_ui/core/usb/application/ports/manager_runtime_ports.dart';
 import 'package:hyperusb_ui/main.dart';
 import 'package:hyperusb_ui/features/home/main_screen.dart';
 import 'package:hyperusb_ui/features/home/device_page.dart';
+import 'package:hyperusb_ui/features/net/net_screen.dart';
+import 'package:hyperusb_ui/features/net/services/ncm_service.dart';
 import 'package:hyperusb_ui/features/serial/serial_screen.dart';
+import 'package:hyperusb_ui/features/serial/services/serial_service.dart';
+
+class _TestShell implements ShellPort {
+  @override
+  Future<String> runRootCommand(
+    String command, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async => '';
+
+  @override
+  Future<Process> startRootProcess(String command) =>
+      Future.error(UnsupportedError('not used by widget fixture'));
+}
+
+class _TestCore implements CorePort {
+  @override
+  Future<CoreStatus> getStatusV2() async => CoreStatus(
+    active: false,
+    storageLuns: const [],
+    keyboard: false,
+    serial: false,
+    uvc: false,
+  );
+
+  @override
+  Future<CoreImageProbe> probeImageV2(String path) =>
+      Future.error(UnsupportedError('not used by widget fixture'));
+
+  @override
+  Future<String> startHidBatchV2({
+    required String coreInstanceId,
+    required int generation,
+    required int intervalMs,
+    required List<String> strokes,
+  }) => Future.error(UnsupportedError('not used by widget fixture'));
+
+  @override
+  Future<dynamic> getHidJobStatusV2(String jobId) =>
+      Future.error(UnsupportedError('not used by widget fixture'));
+
+  @override
+  Future<dynamic> cancelHidJobV2(String jobId) =>
+      Future.error(UnsupportedError('not used by widget fixture'));
+}
+
+class _TestDeployment implements DeploymentPort {
+  @override
+  Future<void> ensureReady() async {}
+}
+
+final _shell = _TestShell();
+final _core = _TestCore();
 
 void main() {
   testWidgets('USB Device Controller shows every device entry point', (
@@ -30,10 +88,17 @@ void main() {
   testWidgets('serial screen exposes only the three product modes', (
     tester,
   ) async {
-    await tester.pumpWidget(const HyperUsbApp(showSplash: false));
-    final serialEntry = find.text('虚拟串口');
-    await tester.ensureVisible(serialEntry);
-    await tester.tap(serialEntry);
+    await tester.pumpWidget(
+      HyperUsbApp(
+        home: SerialScreen(
+          service: SerialService(
+            shell: _shell,
+            core: _core,
+            deployment: _TestDeployment(),
+          ),
+        ),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(find.byType(SerialScreen), findsOneWidget);
@@ -49,10 +114,13 @@ void main() {
   testWidgets(
     'net screen displays real NCM controls and Clash tunnel selection',
     (tester) async {
-      await tester.pumpWidget(const HyperUsbApp(showSplash: false));
-      final netEntry = find.text('虚拟网卡');
-      await tester.ensureVisible(netEntry);
-      await tester.tap(netEntry);
+      await tester.pumpWidget(
+        HyperUsbApp(
+          home: NetScreen(
+            service: NcmService(shell: _shell, core: _core),
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
 
       expect(find.text('虚拟网卡'), findsWidgets);

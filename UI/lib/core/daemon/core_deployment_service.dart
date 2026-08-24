@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'core_client.dart';
 import 'root_shell_service.dart';
+import '../usb/application/ports/manager_runtime_ports.dart';
 
 class CoreInstallationStatus {
   const CoreInstallationStatus({
@@ -16,7 +17,7 @@ class CoreInstallationStatus {
 
 /// Installs only the APK-bundled, current-source ARM64 Core. Replacement is
 /// atomic and the old daemon is stopped with SIGTERM after PID verification.
-class CoreDeploymentService {
+class CoreDeploymentService implements DeploymentPort {
   CoreDeploymentService(this._root, this._client);
   final RootShellService _root;
   final CoreClient _client;
@@ -63,7 +64,7 @@ class CoreDeploymentService {
 
   /// Atomically replaces the daemon only when the APK-bundled binary differs.
   /// This prevents a stale installed Core from silently lacking newer protocol
-  /// capabilities while avoiding an unnecessary daemon restart on every SET.
+  /// capabilities while avoiding an unnecessary daemon restart on every apply.
   Future<bool> deploy() async {
     final bytes = (await rootBundle.load(
       'assets/core/arm64-v8a/hyperusbd',
@@ -86,16 +87,19 @@ class CoreDeploymentService {
     return changed.trim() == 'changed';
   }
 
-  Future<void> start() async {
+  Future<void> start({bool probeExisting = true}) async {
     _startedDaemon = false;
-    try {
-      await _client.ping();
-      return;
-    } catch (_) {}
-    for (var i = 0; i < 20; i++) {
+    if (probeExisting) {
+      try {
+        await _client.ping(timeout: const Duration(seconds: 1));
+        return;
+      } catch (_) {}
+    }
+    final deadline = DateTime.now().add(const Duration(seconds: 6));
+    for (var i = 0; DateTime.now().isBefore(deadline); i++) {
       // A just-terminated daemon can briefly retain the singleton flock while
       // its cleanup threads finish. If a launch exits during that window,
-      // retry the launch itself; polling only PING would never recover.
+      // retry the launch itself; polling only the readiness handshake would never recover.
       _startedDaemon = await _launchDaemonIfAbsent() || _startedDaemon;
       // 首次探测不再无条件等待 250ms；之后逐步退避，仍保留原先约五秒的
       // 启动上限，兼容较慢的 root/文件系统环境。
@@ -105,9 +109,18 @@ class CoreDeploymentService {
         2 => const Duration(milliseconds: 160),
         _ => const Duration(milliseconds: 250),
       };
-      await Future<void>.delayed(delay);
+      final remainingBeforeDelay = deadline.difference(DateTime.now());
+      if (remainingBeforeDelay <= Duration.zero) break;
+      await Future<void>.delayed(
+        delay < remainingBeforeDelay ? delay : remainingBeforeDelay,
+      );
       try {
-        await _client.ping();
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) break;
+        final probeTimeout = remaining < const Duration(seconds: 1)
+            ? remaining
+            : const Duration(seconds: 1);
+        await _client.ping(timeout: probeTimeout).timeout(remaining);
         _startedDaemon = true;
         return;
       } catch (_) {}
@@ -152,6 +165,7 @@ class CoreDeploymentService {
     return result.trim() == 'yes';
   }
 
+  @override
   Future<void> ensureReady() async {
     coreInstanceChangedDuringLastEnsure = false;
     if (_verifiedInThisProcess) {
@@ -173,11 +187,13 @@ class CoreDeploymentService {
     }
     final changed = await deploy();
     // An earlier daemon can survive an atomic binary replacement when its PID
-    // file is missing. It still answers PING through the old socket, so PING
-    // alone cannot prove that the currently installed Core is executing.
+    // file is missing. A readiness handshake alone cannot prove that the
+    // currently installed Core is executing.
     final replaced = changed || await _hasReplacedDaemon();
     if (replaced) await stop();
-    await start();
+    // A known replacement has just stopped the old process. Probing its stale
+    // socket would consume the readiness timeout before the first launch.
+    await start(probeExisting: !replaced);
     coreInstanceChangedDuringLastEnsure = replaced || _startedDaemon;
     _verifiedInThisProcess = true;
   }

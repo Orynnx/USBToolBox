@@ -12,6 +12,7 @@ pub mod usb_config;
 pub mod usb_daemon;
 pub mod usb_gadget;
 pub mod usb_hid;
+pub mod usb_hid_jobs;
 pub mod usb_model;
 pub mod usb_ncm;
 pub mod usb_protocol;
@@ -42,6 +43,8 @@ pub use usb_hid::{
     BOOT_KEYBOARD_DESCRIPTOR, KEYBOARD_REPORT_LENGTH,
 };
 #[allow(unused_imports)]
+pub use usb_hid_jobs::HidJobManager;
+#[allow(unused_imports)]
 pub use usb_model::{
     UsbConfiguration, UsbProfile, UsbRuntimeConfig, UsbRuntimeState, UsbTargetState, UvcConfig,
     UvcFormat, UvcFormatKind, UvcFrame,
@@ -63,9 +66,15 @@ pub use usb_uvc_stub::UsbUvc;
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use uvc_runtime::UsbUvcRuntime;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use uvc_runtime::UVC_SOCKET_PATH;
 #[cfg(not(unix))]
 #[allow(unused_imports)]
 pub use uvc_runtime_stub::UsbUvcRuntime;
+#[cfg(not(unix))]
+#[allow(unused_imports)]
+pub use uvc_runtime_stub::UVC_SOCKET_PATH;
 
 /// USB 核心的统一错误类型。
 #[derive(Debug)]

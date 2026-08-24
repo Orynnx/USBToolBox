@@ -322,7 +322,7 @@ const _values = <String, Map<String, String>>{
     // 虚拟串口服务 (Serial)
     // -------------------------------------------------------------
     'serialService': '串口服务',
-    'serialConnected': '/dev/ttyGS0 · 已连接',
+    'serialConnected': 'CDC ACM · 已连接',
     'parameters': '通信参数',
     'baudRate': '波特率',
     'serialFormat': '8 数据位 · 无校验 · 1 停止位',
@@ -711,7 +711,7 @@ const _values = <String, Map<String, String>>{
     // Virtual Serial Port Service
     // -------------------------------------------------------------
     'serialService': 'Serial Service',
-    'serialConnected': '/dev/ttyGS0 · Connected',
+    'serialConnected': 'CDC ACM · Connected',
     'parameters': 'COMMUNICATION PARAMETERS',
     'baudRate': 'Baud rate',
     'serialFormat': '8 data bits · No parity · 1 stop bit',

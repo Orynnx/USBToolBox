@@ -24,11 +24,13 @@ class MainActivity : FlutterActivity() {
     private val documentsChannel = "org.orynnx.hyperusb/documents"
     private val documentEventsChannel = "org.orynnx.hyperusb/document_events"
     private val uvcChannel = "org.orynnx.hyperusb/uvc"
+    private val uvcEventsChannel = "org.orynnx.hyperusb/uvc_events"
     private val cameraPermissionRequest = 4201
     private val screenCaptureRequest = 4202
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val copyCancellation = ConcurrentHashMap<String, AtomicBoolean>()
     private var documentEventSink: EventChannel.EventSink? = null
+    private var uvcEventSink: EventChannel.EventSink? = null
     private var pendingPicker: MethodChannel.Result? = null
     private var pendingCameraPermission: MethodChannel.Result? = null
     private var pendingScreenCapture: MethodChannel.Result? = null
@@ -36,7 +38,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
-        uvcProducer = UvcProducerController(this)
+        uvcProducer = UvcProducerController(this) { event ->
+            runOnUiThread { uvcEventSink?.success(event) }
+        }
         MethodChannel(engine.dartExecutor.binaryMessenger, documentsChannel)
             .setMethodCallHandler(::handleDocumentCall)
         EventChannel(engine.dartExecutor.binaryMessenger, documentEventsChannel)
@@ -47,6 +51,17 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     documentEventSink = null
+                }
+            })
+        EventChannel(engine.dartExecutor.binaryMessenger, uvcEventsChannel)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    uvcEventSink = events
+                    events?.success(uvcProducer.status())
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    uvcEventSink = null
                 }
             })
         MethodChannel(engine.dartExecutor.binaryMessenger, uvcChannel)
@@ -62,6 +77,8 @@ class MainActivity : FlutterActivity() {
                     uvcProducer.start(
                         requiredString(call, "source"),
                         call.argument<String>("videoUri"),
+                        call.argument<String>("socketPath"),
+                        call.argument<String>("sessionToken"),
                     ),
                 )
                 "setRotation" -> result.success(

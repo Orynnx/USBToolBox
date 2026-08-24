@@ -1,5 +1,5 @@
 import 'dart:async';
-import '../../features/disk/models/virtual_disk.dart';
+import '../usb/domain/virtual_disk.dart';
 import '../../features/disk/services/disk_storage_service.dart';
 import 'core_client.dart';
 import 'core_deployment_service.dart';
@@ -77,12 +77,11 @@ class BootstrapService {
       onProgress?.call('loadingDisks');
       final disks = await _disks.load();
 
-      // 4. STATUS 已携带网络 Function 的实际状态；只对旧 Core 回退到
-      // NET_STATUS，避免启动时多一次 root shell / Unix Socket 往返。
+      // 4. v2 status 是唯一的实际 USB 网络状态来源。
       onProgress?.call('fetchingStatus');
-      final coreStatus = await _client.getStatus();
+      final coreStatus = await _client.getStatusV2();
       final networkStatus =
-          coreStatus.network ?? await _client.getNetworkStatus();
+          coreStatus.network ?? const CoreNetworkStatus.disabled();
 
       onProgress?.call('ready');
       return BootstrapResult(

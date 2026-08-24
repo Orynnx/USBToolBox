@@ -11,7 +11,6 @@ class VirtualDisk {
     required this.readOnly,
     required this.removable,
     required this.enableFua,
-    required this.desiredEnabled,
     required this.ownership,
     required this.sizeBytes,
     this.sourceUri,
@@ -20,14 +19,10 @@ class VirtualDisk {
 
   final String id, name, imagePath;
   final VirtualDiskType type;
-  final bool readOnly, removable, enableFua, desiredEnabled;
+  final bool readOnly, removable, enableFua;
   final DiskBackingOwnership ownership;
   final int sizeBytes;
-
-  /// Persisted read grant for a user-owned source. Never delete this URI.
   final String? sourceUri;
-
-  /// URI of a file created by HyperUSB. Only this URI may be deleted.
   final String? managedDocumentUri;
 
   bool get canDeleteBacking =>
@@ -40,7 +35,6 @@ class VirtualDisk {
     bool? readOnly,
     bool? removable,
     bool? enableFua,
-    bool? desiredEnabled,
     DiskBackingOwnership? ownership,
     int? sizeBytes,
     String? sourceUri,
@@ -53,7 +47,6 @@ class VirtualDisk {
     readOnly: readOnly ?? this.readOnly,
     removable: removable ?? this.removable,
     enableFua: enableFua ?? this.enableFua,
-    desiredEnabled: desiredEnabled ?? this.desiredEnabled,
     ownership: ownership ?? this.ownership,
     sizeBytes: sizeBytes ?? this.sizeBytes,
     sourceUri: sourceUri ?? this.sourceUri,
@@ -69,7 +62,6 @@ class VirtualDisk {
     'readOnly': readOnly,
     'removable': removable,
     'enableFua': enableFua,
-    'desiredEnabled': desiredEnabled,
     'ownership': ownership.name,
     'sizeBytes': sizeBytes,
     'sourceUri': sourceUri,
@@ -77,14 +69,10 @@ class VirtualDisk {
   };
 
   factory VirtualDisk.fromJson(Map<String, dynamic> json) {
-    final legacyManaged = json['managedFile'] == true;
     final ownership = DiskBackingOwnership.values.firstWhere(
       (value) => value.name == json['ownership'],
-      orElse: () => legacyManaged
-          ? DiskBackingOwnership.managedCopy
-          : DiskBackingOwnership.linked,
+      orElse: () => DiskBackingOwnership.linked,
     );
-    final legacyDocumentUri = json['documentUri'] as String?;
     return VirtualDisk(
       id: json['id'] as String,
       name: json['name'] as String,
@@ -95,15 +83,10 @@ class VirtualDisk {
       readOnly: json['readOnly'] == true,
       removable: json['removable'] != false,
       enableFua: json['enableFua'] == true,
-      desiredEnabled: json['desiredEnabled'] == true,
       ownership: ownership,
       sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
-      sourceUri:
-          json['sourceUri'] as String? ??
-          (ownership == DiskBackingOwnership.linked ? legacyDocumentUri : null),
-      managedDocumentUri:
-          json['managedDocumentUri'] as String? ??
-          (ownership == DiskBackingOwnership.linked ? null : legacyDocumentUri),
+      sourceUri: json['sourceUri'] as String?,
+      managedDocumentUri: json['managedDocumentUri'] as String?,
     );
   }
 }

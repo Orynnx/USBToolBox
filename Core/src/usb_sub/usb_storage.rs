@@ -200,13 +200,21 @@ fn configure_lun(lun_path: &Path, lun: &StorageLun) -> UsbResult<()> {
 
     if !lun.ejected {
         let image = lun.image.as_ref().expect("validated LUN has an image");
+        let attribute = lun_path.join("file");
         write_attribute(
-            &lun_path.join("file"),
+            &attribute,
             image
                 .to_str()
                 .expect("validated image path is UTF-8")
                 .as_bytes(),
-        )?;
+        )
+        .map_err(|error| {
+            UsbError::Unavailable(format!(
+                "mass_storage stage=attach path={} backing={} error={error}",
+                attribute.display(),
+                image.display()
+            ))
+        })?;
     }
     Ok(())
 }

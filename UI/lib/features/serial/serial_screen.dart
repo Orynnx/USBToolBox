@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_feature_config.dart' as usb_domain;
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../../theme/app_theme.dart';
 import '../home/device_page.dart';
@@ -12,47 +15,54 @@ import 'widgets/serial_mode_selector.dart';
 import 'widgets/serial_terminal.dart';
 
 class SerialScreen extends StatefulWidget {
-  const SerialScreen({super.key});
+  const SerialScreen({super.key, this.service, this.usb});
+
+  final SerialService? service;
+  final UsbOrchestrator? usb;
 
   @override
   State<SerialScreen> createState() => _SerialScreenState();
 }
 
 class _SerialScreenState extends State<SerialScreen> {
-  final _service = SerialService.instance;
-  SerialServiceStatus _status = SerialService.instance.currentStatus;
-  List<SerialMessage> _messages = SerialService.instance.currentMessages;
+  late final SerialService _service;
+  late SerialServiceStatus _status;
+  late List<SerialMessage> _messages;
   late final StreamSubscription<SerialServiceStatus> _statusSubscription;
   late final StreamSubscription<List<SerialMessage>> _messageSubscription;
-  late final StreamSubscription<UsbRuntimeSnapshot> _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
   bool _processing = false;
   @override
   void initState() {
     super.initState();
+    _service =
+        widget.service ??
+        (throw StateError('Serial runtime is not configured'));
+    _status = _service.currentStatus;
+    _messages = _service.currentMessages;
     _statusSubscription = _service.status.listen((status) {
       if (mounted) setState(() => _status = status);
     });
     _messageSubscription = _service.messages.listen((messages) {
       if (mounted) setState(() => _messages = messages);
     });
-    _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen((
-      snapshot,
-    ) {
-      if (!snapshot.connected || !snapshot.core.serial) {
-        _service.markCoreUnavailable();
-      }
-    });
-    _service.initialize().catchError((_) {
-      // A mode transition reports its own actionable error. Startup remains
-      // non-blocking so an inactive CDC function can still be enabled by User.
-    });
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+      _usbSubscription = usb.states.listen(_applyUsbState);
+    } else {
+      _service.initialize().catchError((_) {
+        // A mode transition reports its own actionable error. Startup remains
+        // non-blocking so an inactive CDC function can still be enabled by User.
+      });
+    }
   }
 
   @override
   void dispose() {
     _statusSubscription.cancel();
     _messageSubscription.cancel();
-    _runtimeSubscription.cancel();
+    _usbSubscription?.cancel();
     super.dispose();
   }
 
@@ -60,7 +70,14 @@ class _SerialScreenState extends State<SerialScreen> {
     if (_processing) return;
     setState(() => _processing = true);
     try {
-      await _service.setMode(mode);
+      final usb = widget.usb;
+      if (usb == null) {
+        throw StateError('USB control plane is not configured');
+      } else {
+        await usb.dispatch(
+          SetSerialMode(usb_domain.SerialMode.values.byName(mode.name)),
+        );
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -71,6 +88,12 @@ class _SerialScreenState extends State<SerialScreen> {
       }
     } finally {
       if (mounted) setState(() => _processing = false);
+    }
+  }
+
+  void _applyUsbState(UsbSystemState state) {
+    if (!state.desired.serial.enabled) {
+      _service.markCoreUnavailable();
     }
   }
 

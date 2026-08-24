@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../home/device_page.dart';
 import 'full_keyboard_screen.dart';
@@ -10,9 +12,10 @@ import 'widgets/hid_components.dart';
 
 /// USB HID 虚拟键盘主页面
 class HidScreen extends StatefulWidget {
-  const HidScreen({super.key, this.service});
+  const HidScreen({super.key, this.service, this.usb});
 
   final KeyboardService? service;
+  final UsbOrchestrator? usb;
 
   @override
   State<HidScreen> createState() => _HidScreenState();
@@ -22,7 +25,7 @@ class _HidScreenState extends State<HidScreen> {
   late final KeyboardService _service;
   late final TextEditingController _textController;
   StreamSubscription<KeyboardServiceStatus>? _subscription;
-  StreamSubscription<UsbRuntimeSnapshot>? _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
 
   KeyboardServiceStatus _status = const KeyboardServiceStatus.initial();
   int _typingIntervalMs = 20;
@@ -31,7 +34,9 @@ class _HidScreenState extends State<HidScreen> {
   @override
   void initState() {
     super.initState();
-    _service = widget.service ?? KeyboardService.instance;
+    _service =
+        widget.service ??
+        (throw StateError('Keyboard runtime is not configured'));
     _status = _service.currentStatus;
     _textController = TextEditingController();
 
@@ -43,21 +48,38 @@ class _HidScreenState extends State<HidScreen> {
       }
     });
 
-    if (widget.service == null) {
-      _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen(
-        (snapshot) => _service.synchronize(snapshot.core),
-      );
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+      _usbSubscription = usb.states.listen(_applyUsbState);
     }
 
-    _service.refreshStatus();
+    if (usb == null) _service.refreshStatus();
   }
 
   @override
   void dispose() {
     _subscription?.cancel();
-    _runtimeSubscription?.cancel();
+    _usbSubscription?.cancel();
     _textController.dispose();
     super.dispose();
+  }
+
+  void _applyUsbState(UsbSystemState state) {
+    if (!mounted) return;
+    final ready =
+        state.health == UsbSystemHealth.ready &&
+        (state.applied?.target.keyboardEnabled ?? false);
+    _service.updateCoreSession(
+      instanceId: state.applied?.sessionToken.coreInstanceId,
+      generation: state.applied?.sessionToken.generation,
+    );
+    setState(
+      () => _status = KeyboardServiceStatus(
+        enabled: state.desired.keyboard.enabled,
+        ready: ready,
+      ),
+    );
   }
 
   void _openFullKeyboard() {
@@ -76,10 +98,11 @@ class _HidScreenState extends State<HidScreen> {
     setState(() => _isOperating = true);
 
     try {
-      if (enable) {
-        await _service.enable();
+      final usb = widget.usb;
+      if (usb != null) {
+        await usb.dispatch(SetKeyboardEnabled(enable));
       } else {
-        await _service.disable();
+        throw StateError('USB control plane is not configured');
       }
     } catch (error) {
       if (mounted) {

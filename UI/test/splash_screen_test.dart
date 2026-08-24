@@ -49,17 +49,16 @@ class _MockCoreClient extends CoreClient {
   _MockCoreClient(super.root);
 
   @override
-  Future<CoreStatus> getStatus() async => CoreStatus(
+  Future<CoreStatus> getStatusV2({
+    Duration timeout = const Duration(seconds: 2),
+  }) async => CoreStatus(
     active: true,
     storageLuns: ['/test.img'],
     keyboard: true,
     serial: false,
     uvc: false,
+    network: const CoreNetworkStatus(enabled: true, ifname: 'rndis0'),
   );
-
-  @override
-  Future<CoreNetworkStatus> getNetworkStatus() async =>
-      const CoreNetworkStatus(enabled: true, ifname: 'rndis0');
 }
 
 void main() {

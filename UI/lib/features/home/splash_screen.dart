@@ -1,12 +1,16 @@
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
 import '../../core/daemon/bootstrap_service.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
 import '../../l10n/app_localizations.dart';
 import '../../main.dart';
 
 class SplashScreen extends StatefulWidget {
-  const SplashScreen({super.key, this.bootstrapService});
+  const SplashScreen({super.key, this.bootstrapService, this.usb});
 
   final BootstrapService? bootstrapService;
+  final UsbOrchestrator? usb;
 
   @override
   State<SplashScreen> createState() => _SplashScreenState();
@@ -57,20 +61,29 @@ class _SplashScreenState extends State<SplashScreen>
       _currentStepKey = 'checkingRoot';
     });
 
+    final startedAt = DateTime.now();
+    developer.log('bootstrap start', name: 'HyperUSB.Bootstrap');
     final result = await _bootstrap.bootstrap(
       onProgress: (step) {
+        developer.log(
+          'bootstrap step=$step elapsedMs=${DateTime.now().difference(startedAt).inMilliseconds}',
+          name: 'HyperUSB.Bootstrap',
+        );
         if (mounted) {
           setState(() => _currentStepKey = step);
         }
       },
     );
+    developer.log(
+      'bootstrap complete root=${result.rootGranted} core=${result.coreReady} '
+      'elapsedMs=${DateTime.now().difference(startedAt).inMilliseconds} '
+      'error=${result.errorMessage ?? '-'}',
+      name: 'HyperUSB.Bootstrap',
+    );
 
     if (!mounted) return;
 
     if (result.rootGranted && result.coreReady) {
-      // 成功就绪后平滑转场进入 AppShell
-      await Future<void>.delayed(const Duration(milliseconds: 350));
-      if (!mounted) return;
       _navigateToApp(result);
     } else {
       setState(() {
@@ -84,10 +97,10 @@ class _SplashScreenState extends State<SplashScreen>
     Navigator.of(context).pushReplacement(
       PageRouteBuilder<void>(
         pageBuilder: (context, animation, secondaryAnimation) =>
-            AppShell(bootstrapResult: result),
+            AppShell(bootstrapResult: result, usb: widget.usb),
         transitionsBuilder: (context, animation, secondaryAnimation, child) =>
             FadeTransition(opacity: animation, child: child),
-        transitionDuration: const Duration(milliseconds: 400),
+        transitionDuration: const Duration(milliseconds: 180),
       ),
     );
   }

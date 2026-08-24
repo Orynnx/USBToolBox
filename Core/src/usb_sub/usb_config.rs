@@ -1,4 +1,4 @@
-//! `SET` 使用的 JSON 配置快照与严格语义校验。
+//! v2 apply/reconcile 使用的 JSON 配置快照与严格语义校验。
 
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -278,7 +278,7 @@ pub fn parse_configuration(snapshot: &[u8]) -> ApiResult<UsbTargetState> {
 }
 
 fn parse_storage_lun(lun: StorageLunConfig) -> ApiResult<StorageLun> {
-    validate_image_path(&lun.image_path)?;
+    let image_path = resolve_storage_backing_path(&lun.image_path)?;
     if lun.cdrom && !lun.read_only {
         return Err(ApiError::new(
             ApiErrorCode::InvalidConfig,
@@ -286,7 +286,7 @@ fn parse_storage_lun(lun: StorageLunConfig) -> ApiResult<StorageLun> {
         ));
     }
     Ok(StorageLun {
-        image: Some(lun.image_path),
+        image: Some(image_path),
         read_only: lun.read_only,
         removable: lun.removable,
         cdrom: lun.cdrom,
@@ -529,6 +529,105 @@ pub fn probe_image(path: &Path) -> ApiResult<ImageProbe> {
     })
 }
 
+/// Resolves a userspace-visible image path to the backing path consumed by
+/// the kernel Mass Storage Function.
+///
+/// Android exposes shared storage through `/storage/emulated/<user>`, which
+/// is a FUSE view. Root userspace can open that path, but the gadget kernel
+/// driver rejects it as a backing file with ENODEV. The same file is exposed
+/// to the kernel at `/data/media/<user>`. Only this exact, numeric-user mapping
+/// is considered, and Android verifies both views before using the candidate.
+fn resolve_storage_backing_path(path: &Path) -> ApiResult<PathBuf> {
+    let probe = probe_image(path)?;
+    let Some(candidate) = android_media_backing_candidate(&probe.path) else {
+        return Ok(probe.path);
+    };
+
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let candidate = std::fs::canonicalize(&candidate).map_err(|error| {
+            ApiError::new(
+                ApiErrorCode::InvalidConfig,
+                format!(
+                    "无法解析镜像的内核 backing path {}：{error}",
+                    candidate.display()
+                ),
+            )
+        })?;
+        let candidate_metadata = std::fs::metadata(&candidate).map_err(|error| {
+            ApiError::new(
+                ApiErrorCode::InvalidConfig,
+                format!(
+                    "无法访问镜像的内核 backing path {}：{error}",
+                    candidate.display()
+                ),
+            )
+        })?;
+        let source_metadata = std::fs::metadata(&probe.path).map_err(|error| {
+            ApiError::new(
+                ApiErrorCode::InvalidConfig,
+                format!("无法复核镜像 {}：{error}", probe.path.display()),
+            )
+        })?;
+        if !candidate_metadata.is_file()
+            || candidate_metadata.len() != source_metadata.len()
+            || candidate_metadata.ino() != source_metadata.ino()
+        {
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidConfig,
+                format!(
+                    "共享存储路径与内核 backing path 不是同一文件：{} -> {}",
+                    probe.path.display(),
+                    candidate.display()
+                ),
+            ));
+        }
+        File::open(&candidate).map_err(|error| {
+            ApiError::new(
+                ApiErrorCode::InvalidConfig,
+                format!(
+                    "内核 backing path 不可读取 {}：{error}",
+                    candidate.display()
+                ),
+            )
+        })?;
+        return Ok(candidate);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        // Host tests cannot observe Android's FUSE/data-media alias. Keeping
+        // the canonical source path also prevents host-specific path rewriting.
+        let _ = candidate;
+        Ok(probe.path)
+    }
+}
+
+fn android_media_backing_candidate(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    if components.next()? != std::path::Component::RootDir
+        || components.next()?.as_os_str() != "storage"
+        || components.next()?.as_os_str() != "emulated"
+    {
+        return None;
+    }
+    let user = components.next()?.as_os_str().to_str()?;
+    if user.is_empty() || !user.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let mut candidate = PathBuf::from("/data/media");
+    candidate.push(user);
+    for component in components {
+        match component {
+            std::path::Component::Normal(value) => candidate.push(value),
+            _ => return None,
+        }
+    }
+    Some(candidate)
+}
+
 fn validate_image_path(path: &Path) -> ApiResult<()> {
     probe_image(path).map(|_| ())
 }
@@ -579,6 +678,34 @@ mod tests {
             UsbTargetState::HyperUsb(configuration) => configuration,
             UsbTargetState::AndroidUsb => panic!("expected active HyperUSB configuration"),
         }
+    }
+
+    #[test]
+    fn maps_only_numeric_android_emulated_storage_to_kernel_backing_path() {
+        assert_eq!(
+            android_media_backing_candidate(Path::new("/storage/emulated/0/HyperUSB/WePE.iso")),
+            Some(PathBuf::from("/data/media/0/HyperUSB/WePE.iso"))
+        );
+        assert_eq!(
+            android_media_backing_candidate(Path::new("/storage/emulated/10/Download/disk.img")),
+            Some(PathBuf::from("/data/media/10/Download/disk.img"))
+        );
+        assert_eq!(
+            android_media_backing_candidate(Path::new(
+                "/storage/emulated/current/HyperUSB/disk.img"
+            )),
+            None
+        );
+        assert_eq!(
+            android_media_backing_candidate(Path::new(
+                "/storage/emulated/0/../10/HyperUSB/disk.img"
+            )),
+            None
+        );
+        assert_eq!(
+            android_media_backing_candidate(Path::new("/data/local/tmp/HyperUSB/disk.img")),
+            None
+        );
     }
 
     #[test]

@@ -222,6 +222,10 @@ pub struct UsbSession {
     uvc_runtime: UsbUvcRuntime,
     net_status: NetStatus,
     state: UsbRuntimeState,
+    // Explicit stop owns recovery reporting. Drop remains a crash-safety
+    // fallback only and must not silently perform a second blocking restore
+    // after an explicit attempt has already failed.
+    drop_cleanup_allowed: bool,
 }
 
 impl UsbSession {
@@ -287,6 +291,7 @@ impl UsbSession {
             uvc_runtime,
             net_status,
             state,
+            drop_cleanup_allowed: true,
         })
     }
 
@@ -317,6 +322,17 @@ impl UsbSession {
             return Err(UsbError::Unavailable("当前 USB 组合未启用键盘".into()));
         }
         HidKeyboardWriter::open(self.composite.hid_endpoint()?, self.udc_state_path())
+    }
+
+    /// 已由 Core 发现的 Boot HID endpoint。Manager 只消费这个观察结果，
+    /// 不得自行扫描 ConfigFS 或猜测 /dev/hidg 编号。
+    pub fn hid_endpoint(&self) -> UsbResult<PathBuf> {
+        if !self.configuration.profile.keyboard_enabled {
+            return Err(UsbError::Unavailable(
+                "当前 USB 组合未启用 Boot Keyboard".into(),
+            ));
+        }
+        self.composite.hid_endpoint()
     }
 
     pub fn serial_endpoint(&self) -> UsbResult<PathBuf> {
@@ -357,7 +373,7 @@ impl UsbSession {
                     return Err(error);
                 }
                 Err(rollback_error) => {
-                    let stop_error = self.stop_inner().err();
+                    let stop_error = self.stop().err();
                     return Err(UsbError::RestoreFailed(format!(
                         "新配置应用失败：{error}；旧配置恢复失败：{rollback_error}{}",
                         stop_error
@@ -473,7 +489,8 @@ impl UsbSession {
         }
     }
 
-    pub fn stop(mut self) -> UsbResult<()> {
+    pub fn stop(&mut self) -> UsbResult<()> {
+        self.drop_cleanup_allowed = false;
         self.stop_inner()
     }
 
@@ -491,11 +508,15 @@ impl UsbSession {
             Some(lease) => lease.restore(),
             None => Ok(()),
         };
-        self.android_lease = None;
-        self.state = UsbRuntimeState::Stopped;
-        self.net_status = NetStatus::disabled();
-
-        info!("HyperUSB session stopped");
+        // Preserve the lease and session context unless Android USB is known
+        // to be back. A later explicit Restore can then retry instead of
+        // relying on Drop or losing the only recovery state.
+        if deactivate.is_ok() && restore.is_ok() {
+            self.android_lease = None;
+            self.state = UsbRuntimeState::Stopped;
+            self.net_status = NetStatus::disabled();
+            info!("HyperUSB session stopped");
+        }
 
         match (deactivate, restore, stop_uvc) {
             (Ok(()), Ok(()), Ok(())) => Ok(()),
@@ -532,6 +553,8 @@ impl UsbSession {
 
 impl Drop for UsbSession {
     fn drop(&mut self) {
-        let _ = self.stop_inner();
+        if self.drop_cleanup_allowed {
+            let _ = self.stop_inner();
+        }
     }
 }

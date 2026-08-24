@@ -2,7 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/domain/usb_feature_config.dart' as usb_domain;
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../disk/services/document_picker_service.dart';
 import '../home/device_page.dart';
@@ -11,62 +14,52 @@ import 'widgets/cam_components.dart';
 
 /// UVC 页面：开关只有在 Core Function 与 Producer 都启动后才显示为开启。
 class CamScreen extends StatefulWidget {
-  const CamScreen({super.key, this.service});
+  const CamScreen({super.key, this.service, this.usb});
 
   final UvcService? service;
+  final UsbOrchestrator? usb;
 
   @override
   State<CamScreen> createState() => _CamScreenState();
 }
 
 class _CamScreenState extends State<CamScreen> {
-  late final UvcService _service = widget.service ?? UvcService.instance;
+  late final UvcService _service =
+      widget.service ?? (throw StateError('UVC runtime is not configured'));
   bool _enabled = false;
   bool _busy = false;
   UvcSource? _selectedSource;
   String? _error;
   int _rotationAngle = 0;
-  StreamSubscription<UsbRuntimeSnapshot>? _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
 
   @override
   void initState() {
     super.initState();
-    if (widget.service == null) {
-      _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen((
-        snapshot,
-      ) {
-        if (!mounted || (snapshot.connected && !snapshot.coreRestarted)) {
-          return;
-        }
-        setState(() {
-          _enabled = false;
-          _selectedSource = null;
-          _rotationAngle = 0;
-        });
-      });
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+      _usbSubscription = usb.states.listen(_applyUsbState);
     }
-    _refresh();
   }
 
   @override
   void dispose() {
-    _runtimeSubscription?.cancel();
+    _usbSubscription?.cancel();
     super.dispose();
   }
 
-  Future<void> _refresh() async {
-    try {
-      final status = await _service.refresh();
-      if (!mounted) return;
-      setState(() {
-        // 已存在的真实 UVC 会话必须反映为开启且锁定来源。
-        _enabled = status.running;
-        _selectedSource = status.source;
-        _rotationAngle = status.rotation;
-      });
-    } catch (_) {
-      // Widget 测试环境没有 Android MethodChannel，保持默认关闭状态。
-    }
+  void _applyUsbState(UsbSystemState state) {
+    if (!mounted) return;
+    final uvc = state.desired.uvc;
+    final ready = state.runtimes.uvc.phase == RuntimePhase.ready;
+    setState(() {
+      _enabled = uvc.enabled && ready;
+      _selectedSource = _enabled
+          ? UvcSource.values.byName(uvc.source.name)
+          : null;
+      _rotationAngle = _enabled ? uvc.rotation : 0;
+    });
   }
 
   Future<void> _setEnabled(bool enabled) async {
@@ -85,7 +78,12 @@ class _CamScreenState extends State<CamScreen> {
       _error = null;
     });
     try {
-      await _service.stop();
+      final usb = widget.usb;
+      if (usb == null) {
+        throw StateError('USB control plane is not configured');
+      } else {
+        await usb.dispatch(const SetUvcEnabled(false));
+      }
       if (!mounted) return;
       setState(() {
         _enabled = false;
@@ -144,7 +142,18 @@ class _CamScreenState extends State<CamScreen> {
       _error = null;
     });
     try {
-      await _service.start(source, videoUri: videoUri);
+      final usb = widget.usb;
+      if (usb == null) {
+        throw StateError('USB control plane is not configured');
+      } else {
+        await usb.dispatch(
+          SetUvcSource(
+            source: usb_domain.UvcSource.values.byName(source.name),
+            fileUri: videoUri,
+          ),
+        );
+        await usb.dispatch(const SetUvcEnabled(true));
+      }
       if (mounted) {
         setState(() {
           _enabled = true;
@@ -171,8 +180,15 @@ class _CamScreenState extends State<CamScreen> {
       _error = null;
     });
     try {
-      final status = await _service.setRotation((_rotationAngle + 90) % 360);
-      if (mounted) setState(() => _rotationAngle = status.rotation);
+      final rotation = (_rotationAngle + 90) % 360;
+      final usb = widget.usb;
+      if (usb == null) {
+        final status = await _service.setRotation(rotation);
+        if (mounted) setState(() => _rotationAngle = status.rotation);
+      } else {
+        await usb.dispatch(SetUvcRotation(rotation));
+        if (mounted) setState(() => _rotationAngle = rotation);
+      }
     } catch (error) {
       if (mounted) setState(() => _error = _friendlyError(error));
     } finally {

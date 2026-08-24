@@ -2,20 +2,22 @@ import 'dart:async';
 import 'dart:developer' as developer;
 
 import 'package:flutter/material.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../core/usb/usb_runtime_coordinator.dart';
+import '../../core/usb/application/usb_orchestrator.dart';
+import '../../core/usb/domain/usb_feature_config.dart' as usb_domain;
+import '../../core/usb/domain/usb_intent.dart';
+import '../../core/usb/domain/usb_system_state.dart';
 import '../../l10n/app_localizations.dart';
 import '../home/device_page.dart';
-import 'models/ncm_configuration.dart';
 import 'services/ncm_service.dart';
 import 'widgets/net_components.dart';
 
 /// NCM USB Ethernet and its privileged DHCP/tunnel lifecycle.
 class NetScreen extends StatefulWidget {
-  const NetScreen({super.key, this.service});
+  const NetScreen({super.key, this.service, this.usb});
 
   final NcmService? service;
+  final UsbOrchestrator? usb;
 
   @override
   State<NetScreen> createState() => _NetScreenState();
@@ -34,50 +36,50 @@ class _NetScreenState extends State<NetScreen> {
   bool _loading = true;
   bool _operating = false;
   String? _error;
-  StreamSubscription<UsbRuntimeSnapshot>? _runtimeSubscription;
+  StreamSubscription<UsbSystemState>? _usbSubscription;
 
   @override
   void initState() {
     super.initState();
-    _service = widget.service ?? NcmService.instance;
-    if (widget.service == null) {
-      _runtimeSubscription = UsbRuntimeCoordinator.shared.snapshots.listen(
-        _applyRuntimeSnapshot,
-      );
+    _service =
+        widget.service ?? (throw StateError('NCM runtime is not configured'));
+    final usb = widget.usb;
+    if (usb != null) {
+      _applyUsbState(usb.current);
+      _usbSubscription = usb.states.listen(_applyUsbState);
     }
     _load();
   }
 
   @override
   void dispose() {
-    _runtimeSubscription?.cancel();
+    _usbSubscription?.cancel();
     super.dispose();
-  }
-
-  void _applyRuntimeSnapshot(UsbRuntimeSnapshot snapshot) {
-    if (!mounted) return;
-    if (!snapshot.connected || !snapshot.network.enabled) {
-      if (_status.enabled || snapshot.coreRestarted) {
-        setState(() => _status = const NcmServiceStatus.disabled());
-      }
-      return;
-    }
-    if (!_status.enabled && !_loading && !_operating) {
-      unawaited(_refreshRuntimeStatus());
-    }
-  }
-
-  Future<void> _refreshRuntimeStatus() async {
-    try {
-      final status = await _service.status();
-      if (mounted) setState(() => _status = status);
-    } catch (_) {}
   }
 
   Future<void> _load() async {
     developer.log('Loading NCM page state', name: 'HyperUSB.NCM');
+    final usb = widget.usb;
+    if (usb != null) {
+      try {
+        final clash = await _service.activeClashTunnel();
+        if (!mounted) return;
+        setState(() {
+          _clashAvailable = clash != null;
+          _loading = false;
+        });
+        _applyUsbState(usb.current);
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            _loading = false;
+            _error = error.toString();
+          });
+        }
+      }
+      return;
+    }
     try {
-      final preferences = await SharedPreferences.getInstance();
       final values = await Future.wait<Object?>([
         _service.status(),
         _service.activeClashTunnel(),
@@ -92,16 +94,9 @@ class _NetScreenState extends State<NetScreen> {
             (!status.enabled && _clashAvailable);
         _androidMac = status.deviceMac?.toUpperCase() ?? _androidMac;
         _usbMac = status.hostMac?.toUpperCase() ?? _usbMac;
-        _phoneIp =
-            status.phoneIp ?? preferences.getString('ncm.phone_ip') ?? _phoneIp;
-        _computerIp =
-            status.computerIp ??
-            preferences.getString('ncm.computer_ip') ??
-            _computerIp;
-        _dhcpEnabled =
-            status.dhcpEnabled ??
-            preferences.getBool('ncm.dhcp_enabled') ??
-            _dhcpEnabled;
+        _phoneIp = status.phoneIp ?? _phoneIp;
+        _computerIp = status.computerIp ?? _computerIp;
+        _dhcpEnabled = status.dhcpEnabled ?? _dhcpEnabled;
         _error = status.error;
       });
       developer.log(
@@ -127,25 +122,11 @@ class _NetScreenState extends State<NetScreen> {
       _error = null;
     });
     try {
-      if (enabled) {
-        final status = await _service.enable(
-          deviceMac: normalizeMac(_androidMac),
-          hostMac: normalizeMac(_usbMac),
-          mode: _useClash ? NcmEgressMode.clash : NcmEgressMode.direct,
-          addresses: NcmIpConfiguration(
-            phoneIp: _phoneIp,
-            computerIp: _computerIp,
-            dhcpEnabled: _dhcpEnabled,
-          ),
-        );
-        if (mounted) setState(() => _status = status);
-        developer.log('NCM enable completed', name: 'HyperUSB.NCM');
+      final usb = widget.usb;
+      if (usb != null) {
+        await _toggleThroughOrchestrator(usb, enabled);
       } else {
-        await _service.disable();
-        if (mounted) {
-          setState(() => _status = const NcmServiceStatus.disabled());
-        }
-        developer.log('NCM disable completed', name: 'HyperUSB.NCM');
+        throw StateError('USB control plane is not configured');
       }
     } catch (error) {
       developer.log(
@@ -157,6 +138,60 @@ class _NetScreenState extends State<NetScreen> {
     } finally {
       if (mounted) setState(() => _operating = false);
     }
+  }
+
+  Future<void> _toggleThroughOrchestrator(
+    UsbOrchestrator usb,
+    bool enabled,
+  ) async {
+    if (!enabled) {
+      await usb.dispatch(const SetNcmEnabled(false));
+      if (mounted) setState(() => _status = const NcmServiceStatus.disabled());
+      return;
+    }
+    final config = usb_domain.NcmDesiredConfig(
+      enabled: true,
+      deviceMac: normalizeMac(_androidMac),
+      hostMac: normalizeMac(_usbMac),
+      phoneIp: _phoneIp,
+      computerIp: _computerIp,
+      dhcpEnabled: _dhcpEnabled,
+      egressMode: _useClash
+          ? usb_domain.NcmEgressMode.clash
+          : usb_domain.NcmEgressMode.direct,
+    );
+    await usb.dispatch(UpdateNcmConfig(config));
+  }
+
+  void _applyUsbState(UsbSystemState state) {
+    if (!mounted || _operating) return;
+    final desired = state.desired.ncm;
+    final ifname = state.applied?.endpoints.ncmIfname;
+    final ready = state.runtimes.ncm.phase == RuntimePhase.ready;
+    setState(() {
+      _status = desired.enabled && ready
+          ? NcmServiceStatus(
+              enabled: true,
+              ifname: ifname,
+              deviceMac: desired.deviceMac,
+              hostMac: desired.hostMac,
+              phoneIp: desired.phoneIp,
+              computerIp: desired.computerIp,
+              dhcpEnabled: desired.dhcpEnabled,
+              mode: desired.egressMode == usb_domain.NcmEgressMode.clash
+                  ? NcmEgressMode.clash
+                  : NcmEgressMode.direct,
+              error: state.runtimes.ncm.lastError,
+            )
+          : const NcmServiceStatus.disabled();
+      _androidMac = desired.deviceMac?.toUpperCase() ?? _androidMac;
+      _usbMac = desired.hostMac?.toUpperCase() ?? _usbMac;
+      _phoneIp = desired.phoneIp;
+      _computerIp = desired.computerIp;
+      _dhcpEnabled = desired.dhcpEnabled;
+      _useClash = desired.egressMode == usb_domain.NcmEgressMode.clash;
+      _error = state.runtimes.ncm.lastError;
+    });
   }
 
   void _refreshAndroidMac() {
@@ -212,14 +247,6 @@ class _NetScreenState extends State<NetScreen> {
       _computerIp = computerIp ?? _computerIp;
       _dhcpEnabled = dhcpEnabled ?? _dhcpEnabled;
     });
-    _persistIpSettings();
-  }
-
-  Future<void> _persistIpSettings() async {
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setString('ncm.phone_ip', _phoneIp);
-    await preferences.setString('ncm.computer_ip', _computerIp);
-    await preferences.setBool('ncm.dhcp_enabled', _dhcpEnabled);
   }
 
   @override

@@ -172,10 +172,7 @@ impl UsbGadgetController {
 
     pub fn unbind(&self) -> UsbResult<()> {
         let udc = self.gadget_path().join("UDC");
-        if udc.exists() && !fs::read_to_string(&udc)?.trim().is_empty() {
-            write_text(&udc, "")?;
-        }
-        Ok(())
+        unbind_if_bound(&udc)
     }
 
     pub fn bind(&self, udc: &str) -> UsbResult<()> {
@@ -392,9 +389,10 @@ impl AndroidUsbLease {
             if !released_by_android {
                 debug!("Android Gadget did not release UDC before fallback unbind");
             }
-            if lease.android_udc_path.exists() {
-                write_text(&lease.android_udc_path, "")?;
-            }
+            // Property service normally leaves this attribute already empty.
+            // Writing another unbind to an empty ConfigFS UDC returns ENODEV
+            // on this DWC3 kernel and used to abort every HyperUSB Apply.
+            unbind_if_bound(&lease.android_udc_path)?;
             // 属性为空后立即继续；若 DWC3 仍在收尾，sync_and_bind 会只对
             // EBUSY 做有界重试，不再额外无条件等待一秒。
             if !wait_for_udc_unbound(&lease.android_udc_path, settle_delay) {
@@ -726,6 +724,29 @@ fn write_text(path: &Path, value: &str) -> UsbResult<()> {
     Ok(())
 }
 
+fn unbind_if_bound(path: &Path) -> UsbResult<()> {
+    let binding = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if binding.trim().is_empty() {
+        return Ok(());
+    }
+    match write_text(path, "") {
+        Ok(()) => Ok(()),
+        // The HAL can race the fallback and unbind between our read and write.
+        // ENODEV is success only when a readback proves the UDC is now empty.
+        Err(UsbError::Io(error)) if error.raw_os_error() == Some(libc::ENODEV) => {
+            match fs::read_to_string(path) {
+                Ok(value) if value.trim().is_empty() => Ok(()),
+                _ => Err(UsbError::Io(error)),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn android_property(name: &str) -> Option<String> {
     read_android_property(name).ok().flatten()
 }
@@ -790,6 +811,32 @@ mod tests {
         ));
         fs::write(&path, "occupied").unwrap();
         write_text(&path, "").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"\n");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn already_empty_udc_is_not_unbound_again() {
+        let path = std::env::temp_dir().join(format!(
+            "hyperusb-empty-udc-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::write(&path, []).unwrap();
+        unbind_if_bound(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bound_udc_receives_an_explicit_unbind() {
+        let path = std::env::temp_dir().join(format!(
+            "hyperusb-bound-udc-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::write(&path, "a600000.dwc3").unwrap();
+        unbind_if_bound(&path).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"\n");
         fs::remove_file(path).unwrap();
     }

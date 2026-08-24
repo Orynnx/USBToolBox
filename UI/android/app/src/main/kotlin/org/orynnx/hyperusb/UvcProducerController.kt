@@ -38,14 +38,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * The app-side UVC Producer.  Core owns ConfigFS/V4L2; this class only turns
  * Android sources into frames for Core's documented uvc.sock protocol.
  */
-class UvcProducerController(private val activity: Activity) : Closeable {
+class UvcProducerController(
+    private val activity: Activity,
+    private val onState: (Map<String, Any>) -> Unit = {},
+) : Closeable {
     companion object {
-        private const val SOCKET_PATH = "/data/adb/usb_sub/uvc.sock"
+        private const val DEFAULT_SOCKET_PATH = "/data/adb/usb_sub/uvc.sock"
         private const val WIDTH = 1280
         private const val HEIGHT = 720
         private const val FPS = 30
@@ -62,7 +66,9 @@ class UvcProducerController(private val activity: Activity) : Closeable {
     private enum class Source { BACK, FRONT, SCREEN, FILE }
 
     private var source: Source? = null
-    private var socket: RootUvcSocket? = null
+    private var socket: UvcSocketClient? = null
+    private var framePipeline: UvcFramePipeline<ByteArray>? = null
+    private var cameraJpegPipeline: UvcFramePipeline<ByteArray>? = null
     private var cameraThread: HandlerThread? = null
     private var camera: CameraDevice? = null
     private var cameraSession: CameraCaptureSession? = null
@@ -72,11 +78,20 @@ class UvcProducerController(private val activity: Activity) : Closeable {
     private val fileExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var fileTask: Future<*>? = null
     private val running = AtomicBoolean(false)
+    @Volatile private var producerState = UvcProducerState.STOPPED
+    @Volatile private var sessionToken = ""
+    @Volatile private var formatNegotiated = false
+    @Volatile private var hostStreaming = false
     private var captureWidth = WIDTH
     private var captureHeight = HEIGHT
     @Volatile private var rotationDegrees = 0
 
-    fun start(sourceName: String, videoUri: String?): Map<String, Any> {
+    fun start(
+        sourceName: String,
+        videoUri: String?,
+        socketPath: String? = null,
+        requestedSessionToken: String? = null,
+    ): Map<String, Any> {
         stopInternal(stopScreenService = false)
         rotationDegrees = 0
         val requestedSource = when (sourceName) {
@@ -98,19 +113,44 @@ class UvcProducerController(private val activity: Activity) : Closeable {
             error("Select an MP4 file first")
         }
 
-        val opened = RootUvcSocket(WIDTH, HEIGHT, FPS)
+        sessionToken = requestedSessionToken.orEmpty()
+        formatNegotiated = false
+        hostStreaming = false
+        transition(UvcProducerState.CONNECTING_CORE)
+        lateinit var opened: UvcSocketClient
+        opened = UvcSocketClient(
+            WIDTH,
+            HEIGHT,
+            FPS,
+            socketPath ?: DEFAULT_SOCKET_PATH,
+            onControlState = { format, streaming -> onSocketControlState(opened, format, streaming) },
+            onFailure = { error -> onSocketFailure(opened, error) },
+        )
         opened.open()
         socket = opened
+        framePipeline = UvcFramePipeline(
+            hostStreaming = ::socketIsStreaming,
+            encodeAndSend = { frame -> if (running.get()) opened.sendFrame(frame) },
+        )
+        cameraJpegPipeline = UvcFramePipeline(
+            hostStreaming = ::socketIsStreaming,
+            encodeAndSend = { jpeg -> transformJpeg(jpeg)?.let(opened::sendFrame) },
+        )
+        transition(UvcProducerState.PRODUCER_CONNECTED)
         this.source = requestedSource
         running.set(true)
         try {
+            transition(UvcProducerState.STARTING_SOURCE)
             when (requestedSource) {
                 Source.BACK -> startCamera(false)
                 Source.FRONT -> startCamera(true)
                 Source.SCREEN -> startScreen()
                 Source.FILE -> startFile(videoUri!!)
             }
+            transition(UvcProducerState.SOURCE_READY)
+            publishNegotiatedState()
         } catch (error: Exception) {
+            transition(UvcProducerState.FAILED, error.message)
             stopInternal(stopScreenService = true)
             throw error
         }
@@ -133,6 +173,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         "fps" to FPS,
         "format" to "mjpeg",
         "rotation" to rotationDegrees,
+        "state" to producerState.wireName(),
+        "sessionToken" to sessionToken,
     )
 
     /** 固定 UVC 描述符无需重建，旋转只改变后续 Producer 帧的像素方向。 */
@@ -161,13 +203,22 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         cameraThread = null
         val activeSocket = socket
         socket = null
+        val activePipeline = framePipeline
+        framePipeline = null
+        val activeCameraJpegPipeline = cameraJpegPipeline
+        cameraJpegPipeline = null
         source = null
         rotationDegrees = 0
+        sessionToken = ""
+        formatNegotiated = false
+        hostStreaming = false
 
         // A file decoder can be waiting inside MediaMetadataRetriever. Cancel
         // it before releasing other frame consumers so it cannot emit again.
         fileTask?.cancel(true)
         fileTask = null
+        activePipeline?.close()
+        activeCameraJpegPipeline?.close()
         try { activeSession?.stopRepeating() } catch (_: Exception) {}
         try { activeSession?.abortCaptures() } catch (_: Exception) {}
         try { activeSession?.close() } catch (_: Exception) {}
@@ -191,7 +242,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                 })
             } catch (_: Exception) {}
         }
-        return mapOf("running" to false)
+        transition(UvcProducerState.STOPPED)
+        return status()
     }
 
     override fun close() {
@@ -257,7 +309,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         reader = ImageReader.newInstance(captureWidth, captureHeight, ImageFormat.JPEG, 3).also { imageReader ->
             imageReader.setOnImageAvailableListener({ sourceReader ->
                 sourceReader.acquireLatestImage()?.use { image ->
-                    sendMjpeg(transformJpeg(readJpeg(image)))
+                    cameraJpegPipeline?.offer(readJpeg(image))
                 }
             }, handler)
         }
@@ -295,7 +347,13 @@ class UvcProducerController(private val activity: Activity) : Closeable {
     private fun startScreen() {
         val capture = UvcScreenCaptureService.projection
             ?: error("Screen capture permission has not been granted")
-        capture.registerCallback(projectionCallback, Handler(activity.mainLooper))
+        // Image conversion, JPEG encoding, and socket writes are all invoked
+        // from this dedicated looper. The main looper only owns the permission
+        // UI; it must never process a screen frame.
+        val thread = HandlerThread("hyperusb-uvc-screen").also { it.start() }
+        cameraThread = thread
+        val handler = Handler(thread.looper)
+        capture.registerCallback(projectionCallback, handler)
         registeredProjection = capture
         val metrics = activity.resources.displayMetrics
         val size = fitWithin(metrics.widthPixels, metrics.heightPixels)
@@ -306,7 +364,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                 sourceReader.acquireLatestImage()?.use { image ->
                     sendMjpeg(rgbaToMjpeg(image))
                 }
-            }, Handler(activity.mainLooper))
+            }, handler)
         }
         display = capture.createVirtualDisplay(
             "HyperUSB UVC screen",
@@ -329,10 +387,22 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                 require(durationUs > 0) { "The selected MP4 has no video duration" }
                 var timestampUs = 0L
                 val frameIntervalUs = 1_000_000L / FPS
+                val startedAtNs = SystemClock.elapsedRealtimeNanos()
+                var frameIndex = 0L
                 while (running.get() && source == Source.FILE && !Thread.currentThread().isInterrupted) {
                     if (!socketIsStreaming()) {
                         Thread.sleep(30)
                         continue
+                    }
+                    val targetNs = startedAtNs + frameIndex * frameIntervalUs * 1_000L
+                    val remainingNs = targetNs - SystemClock.elapsedRealtimeNanos()
+                    if (remainingNs > 0) {
+                        Thread.sleep(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                    } else if (-remainingNs > frameIntervalUs * 2_000L) {
+                        // A slow decoder must skip stale presentation slots;
+                        // catching up by emitting an unbounded burst harms UVC.
+                        frameIndex = (SystemClock.elapsedRealtimeNanos() - startedAtNs) / (frameIntervalUs * 1_000L)
+                        timestampUs = (frameIndex * frameIntervalUs) % durationUs
                     }
                     val bitmap = retriever.getFrameAtTime(timestampUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     if (bitmap != null) {
@@ -342,6 +412,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                     }
                     timestampUs += frameIntervalUs
                     if (timestampUs >= durationUs) timestampUs = 0L
+                    frameIndex++
                 }
             } finally {
                 retriever.release()
@@ -351,6 +422,40 @@ class UvcProducerController(private val activity: Activity) : Closeable {
 
     private fun socketIsStreaming(): Boolean = socket?.canSendFrames == true
 
+    private fun transition(next: UvcProducerState, error: String? = null) {
+        producerState = next
+        val event = HashMap(status())
+        if (error != null) event["error"] = error
+        onState(event)
+    }
+
+    private fun onSocketControlState(
+        activeSocket: UvcSocketClient,
+        format: Boolean,
+        streaming: Boolean,
+    ) {
+        if (socket !== activeSocket || !running.get()) return
+        formatNegotiated = format
+        hostStreaming = streaming
+        publishNegotiatedState()
+    }
+
+    private fun publishNegotiatedState() {
+        if (!running.get()) return
+        when {
+            formatNegotiated && hostStreaming -> transition(UvcProducerState.HOST_STREAMING)
+            formatNegotiated -> transition(UvcProducerState.FORMAT_NEGOTIATED)
+        }
+    }
+
+    private fun onSocketFailure(activeSocket: UvcSocketClient, error: String) {
+        if (socket !== activeSocket || !running.get()) return
+        transition(UvcProducerState.FAILED, error)
+        Thread({
+            if (socket === activeSocket) stopInternal(stopScreenService = true)
+        }, "hyperusb-uvc-failure-cleanup").start()
+    }
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             if (running.get() && source == Source.SCREEN) stop()
@@ -358,7 +463,7 @@ class UvcProducerController(private val activity: Activity) : Closeable {
     }
 
     private fun sendMjpeg(bytes: ByteArray?) {
-        if (bytes != null && running.get() && socketIsStreaming()) socket?.sendFrame(bytes)
+        if (bytes != null && running.get()) framePipeline?.offer(bytes)
     }
 
     private fun readJpeg(image: Image): ByteArray {
@@ -459,16 +564,23 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         )
     }
 
+    /* Obsolete inlined socket implementation retained only as source history;
+       UvcSocketClient above is the sole compiled transport. */
+    /*
     private class RootUvcSocket(
         private val expectedWidth: Int,
         private val expectedHeight: Int,
         private val expectedFps: Int,
+        private val socketPath: String,
+        private val onControlState: (formatCompatible: Boolean, streaming: Boolean) -> Unit,
+        private val onFailure: (String) -> Unit,
     ) : Closeable {
         private var process: Process? = null
         private var input: InputStream? = null
         private var output: OutputStream? = null
         private var controlThread: Thread? = null
-        private val writeLock = Any()
+        @Volatile private var closing = false
+        private val writeLock = ReentrantLock()
         @Volatile var streaming = false
             private set
         @Volatile private var formatCompatible = false
@@ -478,7 +590,8 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         private var sequence = 0L
 
         fun open() {
-            process = ProcessBuilder("su", "-c", "exec toybox nc -U $SOCKET_PATH").start()
+            closing = false
+            process = ProcessBuilder("su", "-c", "exec toybox nc -U $socketPath").start()
             input = BufferedInputStream(process!!.inputStream)
             output = BufferedOutputStream(process!!.outputStream)
             writeMessage(MSG_HELLO, ByteArray(0))
@@ -523,29 +636,42 @@ class UvcProducerController(private val activity: Activity) : Closeable {
                                     width == expectedWidth &&
                                     height == expectedHeight &&
                                     fps == expectedFps
+                                onControlState(formatCompatible, streaming)
                             }
                         }
-                        MSG_STREAM_ON -> streaming = true
-                        MSG_STREAM_OFF -> streaming = false
+                        MSG_STREAM_ON -> {
+                            streaming = true
+                            onControlState(formatCompatible, streaming)
+                        }
+                        MSG_STREAM_OFF -> {
+                            streaming = false
+                            onControlState(formatCompatible, streaming)
+                        }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 streaming = false
                 formatCompatible = false
+                if (!closing) onFailure(error.message ?: error.javaClass.simpleName)
             }
         }
 
-        private fun writeMessage(type: Int, payload: ByteArray) = synchronized(writeLock) {
-            val sink = output ?: error("UVC socket is closed")
-            val header = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-                .put(byteArrayOf('H'.code.toByte(), 'U'.code.toByte(), 'V'.code.toByte(), 'C'.code.toByte()))
-                .putShort(1)
-                .putShort(type.toShort())
-                .putInt(payload.size)
-                .array()
-            sink.write(header)
-            sink.write(payload)
-            sink.flush()
+        private fun writeMessage(type: Int, payload: ByteArray) {
+            writeLock.lock()
+            try {
+                val sink = output ?: error("UVC socket is closed")
+                val header = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+                    .put(byteArrayOf('H'.code.toByte(), 'U'.code.toByte(), 'V'.code.toByte(), 'C'.code.toByte()))
+                    .putShort(1)
+                    .putShort(type.toShort())
+                    .putInt(payload.size)
+                    .array()
+                sink.write(header)
+                sink.write(payload)
+                sink.flush()
+            } finally {
+                writeLock.unlock()
+            }
         }
 
         private fun readExact(stream: InputStream, size: Int): ByteArray {
@@ -560,12 +686,24 @@ class UvcProducerController(private val activity: Activity) : Closeable {
         }
 
         override fun close() {
+            closing = true
             streaming = false
             val currentProcess = process
             val currentControlThread = controlThread
             process = null
             controlThread = null
-            synchronized(writeLock) {
+            // A peer can stop reading while a frame write is blocked. Never
+            // wait forever for that writer before closing its file descriptors.
+            if (writeLock.tryLock(100, TimeUnit.MILLISECONDS)) {
+                try {
+                    try { output?.close() } catch (_: Exception) {}
+                    try { input?.close() } catch (_: Exception) {}
+                    output = null
+                    input = null
+                } finally {
+                    writeLock.unlock()
+                }
+            } else {
                 try { output?.close() } catch (_: Exception) {}
                 try { input?.close() } catch (_: Exception) {}
                 output = null
@@ -589,4 +727,5 @@ class UvcProducerController(private val activity: Activity) : Closeable {
             }
         }
     }
+    */
 }

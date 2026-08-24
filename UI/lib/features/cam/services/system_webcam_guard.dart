@@ -1,6 +1,6 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../../../core/daemon/root_shell_service.dart';
+import '../../../core/usb/application/ports/manager_runtime_ports.dart';
 
 /// Owns a reversible lease for Android's built-in DeviceAsWebcam receiver.
 ///
@@ -17,7 +17,7 @@ class SystemWebcamGuard {
       'name=com.android.deviceaswebcam.DeviceAsWebcamReceiverImpl';
   static const _leaseKey = 'hyperusb.system_webcam_guard.restore_receiver';
 
-  final RootShellService _root;
+  final ShellPort _root;
 
   Future<void> acquire() async {
     final prefs = await SharedPreferences.getInstance();
@@ -33,13 +33,11 @@ class SystemWebcamGuard {
       await _root.runRootCommand(
         // MIUI accepts component-level `disable`, but silently keeps this
         // privileged receiver enabled when `disable-user` is used.
-        'pm disable --user 0 ${RootShellService.shellQuote(_component)}; '
-        'am force-stop ${RootShellService.shellQuote(_package)}',
+        'pm disable --user 0 ${shellQuote(_component)}; '
+        'am force-stop ${shellQuote(_package)}',
       );
     } else {
-      await _root.runRootCommand(
-        'am force-stop ${RootShellService.shellQuote(_package)}',
-      );
+      await _root.runRootCommand('am force-stop ${shellQuote(_package)}');
     }
   }
 
@@ -49,7 +47,7 @@ class SystemWebcamGuard {
     try {
       if (restoreReceiver) {
         await _root.runRootCommand(
-          'pm enable --user 0 ${RootShellService.shellQuote(_component)}',
+          'pm enable --user 0 ${shellQuote(_component)}',
         );
       }
     } finally {
