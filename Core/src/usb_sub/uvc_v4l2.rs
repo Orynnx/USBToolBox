@@ -300,6 +300,14 @@ impl UvcV4l2Backend {
         }
     }
 
+    pub(super) fn idle_wait(&self) -> Duration {
+        if self.device.is_none() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(super::ACTIVE_WORKER_SLEEP_MS)
+        }
+    }
+
     pub(super) fn reset(&mut self, state: &std::sync::Arc<std::sync::Mutex<RuntimeState>>) {
         self.stop_stream(state);
         self.buffers.clear();

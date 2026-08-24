@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'core/daemon/bootstrap_service.dart';
+import 'core/usb/usb_runtime_coordinator.dart';
+import 'features/home/main_screen.dart';
+import 'features/home/splash_screen.dart';
+import 'features/settings/settings_screen.dart';
 import 'l10n/app_localizations.dart';
-import 'settings/settingsScreen.dart';
-import 'subDevice/mainScreen.dart';
 import 'theme/app_theme.dart';
 
 Future<void> main() async {
@@ -28,7 +33,10 @@ Future<void> main() async {
 }
 
 class HyperUsbApp extends StatelessWidget {
-  const HyperUsbApp({super.key});
+  const HyperUsbApp({super.key, this.home, this.showSplash = true});
+
+  final Widget? home;
+  final bool showSplash;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -43,7 +51,7 @@ class HyperUsbApp extends StatelessWidget {
         themeMode: appThemeManager.themeMode,
         theme: appThemeManager.getLightTheme(lightDynamic),
         darkTheme: appThemeManager.getDarkTheme(darkDynamic),
-        home: const AppShell(),
+        home: home ?? (showSplash ? const SplashScreen() : const AppShell()),
       ),
     ),
   );
@@ -51,28 +59,56 @@ class HyperUsbApp extends StatelessWidget {
 
 /// 根导航壳组件，支持底部导航切换动画以及左右滑动手势拖动切换页面
 class AppShell extends StatefulWidget {
-  const AppShell({super.key});
+  const AppShell({super.key, this.bootstrapResult});
+
+  final BootstrapResult? bootstrapResult;
 
   @override
   State<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> {
+class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   int _currentIndex = 0;
   late final PageController _pageController;
 
-  final _pages = const [MainScreen(), SettingsScreen()];
+  late final List<Widget> _pages;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pageController = PageController(initialPage: _currentIndex);
+    _pages = [
+      MainScreen(initialBootstrap: widget.bootstrapResult),
+      const SettingsScreen(),
+    ];
+    final bootstrap = widget.bootstrapResult;
+    unawaited(
+      UsbRuntimeCoordinator.shared.start(
+        initialCore: bootstrap?.coreStatus,
+        initialNetwork: bootstrap?.networkStatus,
+        forceReset: bootstrap?.coreRestarted ?? false,
+      ),
+    );
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    UsbRuntimeCoordinator.shared.stop();
     _pageController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(UsbRuntimeCoordinator.shared.start());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      UsbRuntimeCoordinator.shared.stop();
+    }
   }
 
   void _onDestinationSelected(int index) {
@@ -89,6 +125,7 @@ class _AppShellState extends State<AppShell> {
           curve: Curves.easeInOutCubic,
         );
       }
+      unawaited(UsbRuntimeCoordinator.shared.refresh());
     }
   }
 
@@ -103,6 +140,7 @@ class _AppShellState extends State<AppShell> {
           setState(() {
             _currentIndex = index;
           });
+          unawaited(UsbRuntimeCoordinator.shared.refresh());
         },
         children: _pages,
       ),

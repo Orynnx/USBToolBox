@@ -278,7 +278,7 @@ impl UsbGadgetController {
         }
     }
 
-    /// 将文件系统缓冲刷新到 backing file，再绑定 UDC。
+    /// ConfigFS 属性写入已同步提交到内核；直接绑定 UDC。
     pub fn sync_and_bind(&self, udc: &str, timeout: Duration) -> UsbResult<()> {
         let gadget = self.gadget_path();
         let udc_path = gadget.join("UDC");
@@ -287,11 +287,6 @@ impl UsbGadgetController {
             gadget.display(),
             udc_path.display()
         );
-        #[cfg(unix)]
-        unsafe {
-            debug!("sync_and_bind stage=sync");
-            libc::sync();
-        }
         let deadline = Instant::now() + timeout;
         loop {
             match self.bind(udc) {
@@ -391,13 +386,20 @@ impl AndroidUsbLease {
             set_android_property("sys.usb.adb.disabled", "1")?;
             set_android_property("vendor.sys.usb.adb.disabled", "1")?;
             set_android_property("sys.usb.config", "none")?;
-            thread::sleep(release_delay);
+            // 属性服务通常会自行解绑 g1。仅在它确实仍绑定时才等待到
+            // release_delay 上限，避免每次切换无条件阻塞两秒。
+            let released_by_android = wait_for_udc_unbound(&lease.android_udc_path, release_delay);
+            if !released_by_android {
+                debug!("Android Gadget did not release UDC before fallback unbind");
+            }
             if lease.android_udc_path.exists() {
                 write_text(&lease.android_udc_path, "")?;
             }
-            // ConfigFS 的 UDC 属性已清空，并不代表 DWC3 驱动已经完成端点和中断收尾。
-            // 参考脚本在此显式等待；否则紧接着绑定另一个 Gadget 会收到 EBUSY。
-            thread::sleep(settle_delay);
+            // 属性为空后立即继续；若 DWC3 仍在收尾，sync_and_bind 会只对
+            // EBUSY 做有界重试，不再额外无条件等待一秒。
+            if !wait_for_udc_unbound(&lease.android_udc_path, settle_delay) {
+                debug!("Android Gadget UDC remains non-empty after explicit unbind");
+            }
             Ok(())
         })();
         if let Err(error) = takeover {
@@ -423,6 +425,24 @@ impl AndroidUsbLease {
 
     pub fn original_config(&self) -> &str {
         &self.recovery_state.original_usb_config
+    }
+}
+
+/// 等待 Android Gadget 的 UDC 属性变为空。该属性是我们唯一可靠的
+/// 可观察释放信号；失败时由调用方的 EBUSY 重试继续兜底。
+fn wait_for_udc_unbound(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let unbound = fs::read_to_string(path)
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true);
+        if unbound {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

@@ -81,6 +81,14 @@ const _values = <String, Map<String, String>>{
     'disabled': '已禁用',
     'commonReady': '已就绪',
     'commonNotEnabled': '未就绪',
+    'checkingRoot': '正在检查并建立 Root 授权会话...',
+    'deployingCore': '正在校验并就绪 USB Core 守护进程...',
+    'loadingDisks': '正在预加载虚拟磁盘配置...',
+    'fetchingStatus': '正在获取全局设备运行状态...',
+    'bootstrapFailed': '环境初始化未就绪',
+    'retryBootstrap': '重新初始化',
+    'enterDirectly': '跳过并进入',
+    'rootPermissionRequired': '需要 Root 权限以控制 USB 底层驱动',
 
     // -------------------------------------------------------------
     // 控制中心主页与环境信息
@@ -359,7 +367,7 @@ const _values = <String, Map<String, String>>{
     'cameraPermissionDenied': '相机权限已被拒绝，无法开启摄像头',
     'screenPermissionDenied': '录屏权限已被拒绝，无法推流屏幕',
     'videoFileRequired': '请先选择要推流的视频文件',
-    'uvcCapabilityDesc': '启用USB摄像头能力支持',
+    'uvcCapabilityDesc': '选择视频源并启动 USB 摄像头',
     'enableStreaming': '启用传输',
     'rotateCamera': '旋转相机',
     'rotateCameraDesc': '将相机顺时针旋转90°',
@@ -446,6 +454,15 @@ const _values = <String, Map<String, String>>{
     'disabled': 'Disabled',
     'commonReady': 'Ready',
     'commonNotEnabled': 'Not Ready',
+    'checkingRoot': 'Establishing Root authorization session...',
+    'deployingCore': 'Verifying USB Core daemon...',
+    'loadingDisks': 'Preloading virtual disks...',
+    'fetchingStatus': 'Fetching device status...',
+    'bootstrapFailed': 'Initialization Failed',
+    'retryBootstrap': 'Retry',
+    'enterDirectly': 'Skip & Continue',
+    'rootPermissionRequired':
+        'Root permission is required for USB device control',
 
     // -------------------------------------------------------------
     // Main Dashboard & Environment Info
@@ -741,7 +758,7 @@ const _values = <String, Map<String, String>>{
     'screenPermissionDenied':
         'Screen capture permission denied, unable to stream screen',
     'videoFileRequired': 'Please select a video file to stream first',
-    'uvcCapabilityDesc': 'Enable USB webcam capability support',
+    'uvcCapabilityDesc': 'Select a video source and start the USB webcam',
     'enableStreaming': 'Enable Streaming',
     'rotateCamera': 'Rotate Camera',
     'rotateCameraDesc': 'Rotate camera 90° clockwise',

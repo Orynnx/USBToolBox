@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hyperusb_ui/l10n/app_localizations.dart';
-import 'package:hyperusb_ui/subDevice/disk/components.dart';
+import 'package:hyperusb_ui/features/disk/widgets/disk_components.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

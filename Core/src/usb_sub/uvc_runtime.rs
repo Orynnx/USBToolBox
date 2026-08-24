@@ -27,6 +27,7 @@ mod uvc_v4l2;
 mod uvc_v4l2 {
     use super::{RuntimeState, UsbResult};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     pub(super) struct UvcV4l2Backend;
 
@@ -37,6 +38,10 @@ mod uvc_v4l2 {
 
         pub(super) fn poll(&mut self, _state: &Arc<Mutex<RuntimeState>>) {}
 
+        pub(super) fn idle_wait(&self) -> Duration {
+            Duration::from_millis(250)
+        }
+
         pub(super) fn reset(&mut self, _state: &Arc<Mutex<RuntimeState>>) {}
 
         pub(super) fn stop(&mut self, _state: &Arc<Mutex<RuntimeState>>) {}
@@ -45,7 +50,7 @@ mod uvc_v4l2 {
 
 use uvc_v4l2::UvcV4l2Backend;
 
-const WORKER_SLEEP_MS: u64 = 20;
+const ACTIVE_WORKER_SLEEP_MS: u64 = 20;
 // Keep enough producer frames to prime every V4L2 MMAP buffer before the
 // kernel stream starts. Older frames are still discarded in favour of latency.
 const FRAME_QUEUE_CAPACITY: usize = 4;
@@ -126,7 +131,7 @@ struct QueuedFrame {
     timestamp_ns: u64,
     data_size: u32,
     flags: u32,
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -439,11 +444,11 @@ fn run_runtime(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(WORKER_SLEEP_MS));
+                thread::sleep(v4l2_backend.idle_wait());
             }
             Err(error) => {
                 warn!("UVC Runtime accept 出错：{error}");
-                thread::sleep(Duration::from_millis(WORKER_SLEEP_MS));
+                thread::sleep(v4l2_backend.idle_wait());
             }
         }
     }
@@ -537,7 +542,6 @@ fn run_producer_session(
     let mut greeted = false;
     loop {
         let header = read_message_header(stream)?;
-        let payload = read_payload(stream, header.payload_size)?;
 
         match header.message_type {
             MSG_HELLO => {
@@ -545,6 +549,12 @@ fn run_producer_session(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "Producer HELLO 重复",
+                    ));
+                }
+                if header.payload_size != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Producer HELLO 不接受 payload",
                     ));
                 }
                 greeted = true;
@@ -557,7 +567,7 @@ fn run_producer_session(
                         "FRAME 之前缺少 HELLO",
                     ));
                 }
-                handle_frame_payload(state, &payload)?;
+                handle_frame_message(stream, state, header.payload_size)?;
             }
             MSG_FORMAT | MSG_STREAM_ON | MSG_STREAM_OFF => {
                 if !greeted {
@@ -570,9 +580,11 @@ fn run_producer_session(
                     "收到 Producer 端不应发送的 UVC 消息：type={}",
                     header.message_type
                 );
+                let _ = read_payload(stream, header.payload_size)?;
             }
             other => {
                 warn!("未支持的 UVC 消息类型：{other}");
+                let _ = read_payload(stream, header.payload_size)?;
             }
         }
     }
@@ -591,22 +603,35 @@ fn send_hello_ack(state: &Arc<Mutex<RuntimeState>>) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_frame_payload(state: &Arc<Mutex<RuntimeState>>, payload: &[u8]) -> io::Result<()> {
-    if payload.len() < FRAME_HEADER_SIZE {
+fn handle_frame_message(
+    stream: &mut UnixStream,
+    state: &Arc<Mutex<RuntimeState>>,
+    payload_size: u32,
+) -> io::Result<()> {
+    let payload_size = usize::try_from(payload_size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame payload size overflow"))?;
+    if payload_size < FRAME_HEADER_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "FRAME payload 不足",
         ));
     }
-
-    let frame = parse_frame_header(payload)?;
-    let data = &payload[FRAME_HEADER_SIZE..];
-    if data.len() != frame.data_size as usize {
+    let mut header = [0u8; FRAME_HEADER_SIZE];
+    stream.read_exact(&mut header)?;
+    let frame = parse_frame_header(&header)?;
+    let data_size = usize::try_from(frame.data_size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "frame dataSize overflow"))?;
+    if payload_size != FRAME_HEADER_SIZE + data_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "FRAME dataSize 与实际 payload 不匹配",
         ));
     }
+    if data_size > MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "UVC 帧过大"));
+    }
+    let mut data = vec![0u8; data_size];
+    stream.read_exact(&mut data)?;
 
     let mut runtime = state.lock().unwrap();
     let Some(expected_format) = &runtime.negotiated_format else {
@@ -618,10 +643,10 @@ fn handle_frame_payload(state: &Arc<Mutex<RuntimeState>>, payload: &[u8]) -> io:
         return Ok(());
     }
     if let Some(expected_bytes) = expected_format.expected_data_size() {
-        if expected_bytes != data.len() {
+        if expected_bytes != data_size {
             warn!(
                 "YUYV 帧尺寸不匹配：expected={expected_bytes} actual={}",
-                data.len()
+                data_size
             );
             return Ok(());
         }
@@ -630,17 +655,12 @@ fn handle_frame_payload(state: &Arc<Mutex<RuntimeState>>, payload: &[u8]) -> io:
         return Ok(());
     }
 
-    if data.len() > MAX_FRAME_BYTES {
-        warn!("UVC 帧过大，丢弃 seq={}", frame.sequence);
-        return Ok(());
-    }
-
     runtime.queue_frame(QueuedFrame {
         sequence: frame.sequence,
         timestamp_ns: frame.timestamp_ns,
         data_size: frame.data_size,
         flags: frame.flags,
-        data: Arc::from(data),
+        data: Arc::new(data),
     });
     debug!(
         "UVC Runtime 缓存帧 seq={} timestamp={}ns flags=0x{:08x} size={}",

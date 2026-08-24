@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperusb_ui/hid/keyboard_text_encoder.dart';
+import 'package:hyperusb_ui/features/hid/services/keyboard_text_encoder.dart';
 
 void main() {
   group('KeyboardTextEncoder tests', () {
@@ -68,53 +68,86 @@ void main() {
     });
 
     test('encodes whitespace and control characters', () {
-      expect(KeyboardTextEncoder.encodeChar(' '), const KeyStroke(key: 'SPACE'));
-      expect(KeyboardTextEncoder.encodeChar('\n'), const KeyStroke(key: 'ENTER'));
+      expect(
+        KeyboardTextEncoder.encodeChar(' '),
+        const KeyStroke(key: 'SPACE'),
+      );
+      expect(
+        KeyboardTextEncoder.encodeChar('\n'),
+        const KeyStroke(key: 'ENTER'),
+      );
       expect(KeyboardTextEncoder.encodeChar('\t'), const KeyStroke(key: 'TAB'));
     });
 
     test('encodes punctuation symbols with and without shift', () {
-      expect(KeyboardTextEncoder.encodeChar('-'), const KeyStroke(key: 'MINUS'));
+      expect(
+        KeyboardTextEncoder.encodeChar('-'),
+        const KeyStroke(key: 'MINUS'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('_'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'MINUS'),
       );
-      expect(KeyboardTextEncoder.encodeChar('='), const KeyStroke(key: 'EQUAL'));
+      expect(
+        KeyboardTextEncoder.encodeChar('='),
+        const KeyStroke(key: 'EQUAL'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('+'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'EQUAL'),
       );
-      expect(KeyboardTextEncoder.encodeChar('['), const KeyStroke(key: 'LEFTBRACKET'));
+      expect(
+        KeyboardTextEncoder.encodeChar('['),
+        const KeyStroke(key: 'LEFTBRACKET'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('{'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'LEFTBRACKET'),
       );
-      expect(KeyboardTextEncoder.encodeChar(']'), const KeyStroke(key: 'RIGHTBRACKET'));
+      expect(
+        KeyboardTextEncoder.encodeChar(']'),
+        const KeyStroke(key: 'RIGHTBRACKET'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('}'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'RIGHTBRACKET'),
       );
-      expect(KeyboardTextEncoder.encodeChar(r'\'), const KeyStroke(key: 'BACKSLASH'));
+      expect(
+        KeyboardTextEncoder.encodeChar(r'\'),
+        const KeyStroke(key: 'BACKSLASH'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('|'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'BACKSLASH'),
       );
-      expect(KeyboardTextEncoder.encodeChar(';'), const KeyStroke(key: 'SEMICOLON'));
+      expect(
+        KeyboardTextEncoder.encodeChar(';'),
+        const KeyStroke(key: 'SEMICOLON'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar(':'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'SEMICOLON'),
       );
-      expect(KeyboardTextEncoder.encodeChar("'"), const KeyStroke(key: 'QUOTE'));
+      expect(
+        KeyboardTextEncoder.encodeChar("'"),
+        const KeyStroke(key: 'QUOTE'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('"'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'QUOTE'),
       );
-      expect(KeyboardTextEncoder.encodeChar('`'), const KeyStroke(key: 'GRAVE'));
+      expect(
+        KeyboardTextEncoder.encodeChar('`'),
+        const KeyStroke(key: 'GRAVE'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('~'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'GRAVE'),
       );
-      expect(KeyboardTextEncoder.encodeChar(','), const KeyStroke(key: 'COMMA'));
+      expect(
+        KeyboardTextEncoder.encodeChar(','),
+        const KeyStroke(key: 'COMMA'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('<'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'COMMA'),
@@ -124,7 +157,10 @@ void main() {
         KeyboardTextEncoder.encodeChar('>'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'DOT'),
       );
-      expect(KeyboardTextEncoder.encodeChar('/'), const KeyStroke(key: 'SLASH'));
+      expect(
+        KeyboardTextEncoder.encodeChar('/'),
+        const KeyStroke(key: 'SLASH'),
+      );
       expect(
         KeyboardTextEncoder.encodeChar('?'),
         const KeyStroke(modifiers: ['SHIFT'], key: 'SLASH'),

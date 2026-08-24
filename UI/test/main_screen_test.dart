@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperusb_ui/core/core_client.dart';
-import 'package:hyperusb_ui/core/core_deployment_service.dart';
-import 'package:hyperusb_ui/core/root_shell_service.dart';
+import 'package:hyperusb_ui/core/daemon/core_client.dart';
+import 'package:hyperusb_ui/core/daemon/core_deployment_service.dart';
+import 'package:hyperusb_ui/core/daemon/root_shell_service.dart';
+import 'package:hyperusb_ui/core/usb/usb_session_service.dart';
+import 'package:hyperusb_ui/features/disk/models/virtual_disk.dart';
+import 'package:hyperusb_ui/features/disk/services/disk_storage_service.dart';
+import 'package:hyperusb_ui/features/home/main_screen.dart';
 import 'package:hyperusb_ui/l10n/app_localizations.dart';
-import 'package:hyperusb_ui/storage/models/virtual_disk.dart';
-import 'package:hyperusb_ui/storage/services/disk_storage_service.dart';
-import 'package:hyperusb_ui/subDevice/mainScreen.dart';
-import 'package:hyperusb_ui/usb/usb_session_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeRootShellService extends RootShellService {

@@ -1,15 +1,16 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
 import 'package:hyperusb_ui/main.dart';
-import 'package:hyperusb_ui/subDevice/mainScreen.dart';
-import 'package:hyperusb_ui/subDevice/devicePage.dart';
-import 'package:hyperusb_ui/subDevice/serial/serialScreen.dart';
+import 'package:hyperusb_ui/features/home/main_screen.dart';
+import 'package:hyperusb_ui/features/home/device_page.dart';
+import 'package:hyperusb_ui/features/serial/serial_screen.dart';
 
 void main() {
   testWidgets('USB Device Controller shows every device entry point', (
     tester,
   ) async {
-    await tester.pumpWidget(const HyperUsbApp());
+    await tester.pumpWidget(const HyperUsbApp(showSplash: false));
+    await tester.pumpAndSettle();
     expect(find.byType(MainScreen), findsOneWidget);
     expect(find.text('虚拟磁盘'), findsOneWidget);
     expect(find.text('虚拟 HID'), findsOneWidget);
@@ -19,7 +20,7 @@ void main() {
   });
 
   testWidgets('device pages use the shared Material scaffold', (tester) async {
-    await tester.pumpWidget(const HyperUsbApp());
+    await tester.pumpWidget(const HyperUsbApp(showSplash: false));
     await tester.tap(find.text('虚拟磁盘'));
     await tester.pumpAndSettle();
 
@@ -29,7 +30,7 @@ void main() {
   testWidgets('serial screen exposes only the three product modes', (
     tester,
   ) async {
-    await tester.pumpWidget(const HyperUsbApp());
+    await tester.pumpWidget(const HyperUsbApp(showSplash: false));
     final serialEntry = find.text('虚拟串口');
     await tester.ensureVisible(serialEntry);
     await tester.tap(serialEntry);
@@ -48,7 +49,7 @@ void main() {
   testWidgets(
     'net screen displays real NCM controls and Clash tunnel selection',
     (tester) async {
-      await tester.pumpWidget(const HyperUsbApp());
+      await tester.pumpWidget(const HyperUsbApp(showSplash: false));
       final netEntry = find.text('虚拟网卡');
       await tester.ensureVisible(netEntry);
       await tester.tap(netEntry);
@@ -75,38 +76,36 @@ void main() {
     },
   );
 
-  testWidgets(
-    'cam screen only starts source selection after the master switch is enabled',
-    (tester) async {
-      await tester.pumpWidget(const HyperUsbApp());
-      final camEntry = find.text('虚拟摄像头');
-      await tester.ensureVisible(camEntry);
-      await tester.tap(camEntry);
-      await tester.pumpAndSettle();
+  testWidgets('cam switch selects a source before reporting enabled', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const HyperUsbApp(showSplash: false));
+    final camEntry = find.text('虚拟摄像头');
+    await tester.ensureVisible(camEntry);
+    await tester.tap(camEntry);
+    await tester.pumpAndSettle();
 
-      expect(find.text('USB 摄像头'), findsWidgets);
-      expect(find.text('启用USB摄像头能力支持'), findsOneWidget);
-      expect(find.byType(Switch), findsOneWidget);
-      expect(find.text('后置'), findsNothing);
+    expect(find.text('USB 摄像头'), findsWidgets);
+    expect(find.text('选择视频源并启动 USB 摄像头'), findsOneWidget);
+    expect(find.byType(Switch), findsOneWidget);
+    expect(find.text('后置'), findsNothing);
 
-      await tester.tap(find.byType(Switch));
-      await tester.pumpAndSettle();
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
 
-      expect(find.text('选择视频源'), findsOneWidget);
-      await tester.tap(find.text('选择'));
-      await tester.pumpAndSettle();
-      expect(find.text('后置'), findsOneWidget);
-      expect(find.text('前置'), findsOneWidget);
-      expect(find.text('屏幕'), findsOneWidget);
-      expect(find.text('视频文件'), findsOneWidget);
-      expect(find.text('启用传输'), findsNothing);
-    },
-  );
+    expect(find.text('选择视频源'), findsOneWidget);
+    expect(find.text('后置'), findsOneWidget);
+    expect(find.text('前置'), findsOneWidget);
+    expect(find.text('屏幕'), findsOneWidget);
+    expect(find.text('视频文件'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+    expect(find.text('启用传输'), findsNothing);
+  });
 
   testWidgets(
     'about screen displays developer info, 5-tap easter egg, version card, and contact channels',
     (tester) async {
-      await tester.pumpWidget(const HyperUsbApp());
+      await tester.pumpWidget(const HyperUsbApp(showSplash: false));
       // Navigate to Settings bottom nav tab
       final settingsNav = find.text('设置');
       await tester.tap(settingsNav);

@@ -1,11 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperusb_ui/core/core_client.dart';
-import 'package:hyperusb_ui/core/core_deployment_service.dart';
-import 'package:hyperusb_ui/core/root_shell_service.dart';
-import 'package:hyperusb_ui/hid/keyboard_service.dart';
-import 'package:hyperusb_ui/storage/models/virtual_disk.dart';
-import 'package:hyperusb_ui/storage/services/disk_storage_service.dart';
-import 'package:hyperusb_ui/usb/usb_session_service.dart';
+import 'package:hyperusb_ui/core/daemon/core_client.dart';
+import 'package:hyperusb_ui/core/daemon/core_deployment_service.dart';
+import 'package:hyperusb_ui/core/daemon/root_shell_service.dart';
+import 'package:hyperusb_ui/core/usb/usb_session_service.dart';
+import 'package:hyperusb_ui/features/disk/models/virtual_disk.dart';
+import 'package:hyperusb_ui/features/disk/services/disk_storage_service.dart';
+import 'package:hyperusb_ui/features/hid/services/keyboard_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeRootShellService extends RootShellService {
@@ -22,7 +22,9 @@ class FakeRootShellService extends RootShellService {
       if (command.contains('STATUS')) {
         return 'OK {"state":"active","storageLuns":[],"keyboard":true,"serial":false,"uvc":false}\n';
       }
-      if (command.contains('BOOT_KEY')) return 'OK\n';
+      if (command.contains('BOOT_KEY') || command.contains('BOOT_BATCH')) {
+        return 'OK\n';
+      }
       if (command.contains('PING')) return 'OK\n';
     }
     return '';
@@ -143,18 +145,18 @@ void main() {
       },
     );
 
-    test('typeText(Ab1!) sends strokes sequentially in order', () async {
+    test('typeText(Ab1!) batches strokes in order', () async {
       await service.typeText('Ab1!', intervalMs: 1);
 
-      final bootKeyCommands = fakeRoot.executedCommands
-          .where((cmd) => cmd.contains('BOOT_KEY'))
+      final bootBatchCommands = fakeRoot.executedCommands
+          .where((cmd) => cmd.contains('BOOT_BATCH'))
           .toList();
 
-      expect(bootKeyCommands.length, 4);
-      expect(bootKeyCommands[0], contains('BOOT_KEY SHIFT A'));
-      expect(bootKeyCommands[1], contains('BOOT_KEY B'));
-      expect(bootKeyCommands[2], contains('BOOT_KEY 1'));
-      expect(bootKeyCommands[3], contains('BOOT_KEY SHIFT 1'));
+      expect(bootBatchCommands, hasLength(1));
+      expect(
+        bootBatchCommands.single,
+        contains('BOOT_BATCH 1 SHIFT A|B|1|SHIFT 1'),
+      );
     });
 
     test(

@@ -80,6 +80,10 @@ pub enum ApiRequest {
     Ping,
     Status,
     BootKey(KeyChord),
+    BootBatch {
+        interval_ms: u16,
+        chords: Vec<KeyChord>,
+    },
     NetStatus,
 }
 
@@ -139,6 +143,9 @@ pub fn parse_request(line: &str) -> ApiResult<ApiRequest> {
     if command.eq_ignore_ascii_case("BOOT_KEY") {
         return parse_boot_key(arguments).map(ApiRequest::BootKey);
     }
+    if command.eq_ignore_ascii_case("BOOT_BATCH") {
+        return parse_boot_batch(arguments);
+    }
     if command.eq_ignore_ascii_case("NET_STATUS") {
         if !arguments.is_empty() {
             return Err(ApiError::new(
@@ -187,6 +194,38 @@ fn parse_boot_key(arguments: &str) -> ApiResult<KeyChord> {
     let keys = key.into_iter().collect::<Vec<_>>();
     KeyChord::new(modifiers, keys)
         .map_err(|error| ApiError::new(ApiErrorCode::InvalidCommand, error.to_string()))
+}
+
+fn parse_boot_batch(arguments: &str) -> ApiResult<ApiRequest> {
+    let (interval, encoded_chords) = arguments
+        .split_once(|character: char| character.is_ascii_whitespace())
+        .ok_or_else(|| ApiError::new(ApiErrorCode::InvalidCommand, "BOOT_BATCH 缺少参数"))?;
+    let interval_ms = interval.parse::<u16>().map_err(|_| {
+        ApiError::new(
+            ApiErrorCode::InvalidCommand,
+            "BOOT_BATCH 间隔必须是 0 到 1000 的毫秒值",
+        )
+    })?;
+    if interval_ms > 1000 {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidCommand,
+            "BOOT_BATCH 间隔必须是 0 到 1000 的毫秒值",
+        ));
+    }
+    let chords = encoded_chords
+        .split('|')
+        .map(parse_boot_key)
+        .collect::<ApiResult<Vec<_>>>()?;
+    if chords.is_empty() || chords.len() > 128 {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidCommand,
+            "BOOT_BATCH 必须包含 1 到 128 组按键",
+        ));
+    }
+    Ok(ApiRequest::BootBatch {
+        interval_ms,
+        chords,
+    })
 }
 
 fn parse_modifier(name: &str) -> Option<Modifiers> {
@@ -413,6 +452,25 @@ mod tests {
                 ApiErrorCode::InvalidCommand
             );
         }
+    }
+
+    #[test]
+    fn boot_batch_parses_interval_and_chords() {
+        let ApiRequest::BootBatch {
+            interval_ms,
+            chords,
+        } = parse_request("BOOT_BATCH 20 SHIFT A|B|ENTER").unwrap()
+        else {
+            panic!("expected boot batch");
+        };
+        assert_eq!(interval_ms, 20);
+        assert_eq!(chords.len(), 3);
+        assert_eq!(chords[0].modifiers, Modifiers::LEFT_SHIFT);
+        assert_eq!(chords[0].keys, vec![Key::A]);
+        assert_eq!(
+            parse_request("BOOT_BATCH 1001 A").unwrap_err().code,
+            ApiErrorCode::InvalidCommand
+        );
     }
 
     #[test]

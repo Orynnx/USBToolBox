@@ -1,6 +1,7 @@
 //! Root Unix Socket Daemon 与唯一 USB 控制线程。
 
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{error, warn};
 
@@ -24,6 +25,7 @@ pub fn restore() -> Result<(), String> {
 }
 
 struct UsbController {
+    instance_id: String,
     runtime: UsbRuntimeConfig,
     session: Option<UsbSession>,
     keyboard: Option<HidKeyboardWriter>,
@@ -32,6 +34,10 @@ struct UsbController {
 impl UsbController {
     fn new(runtime: UsbRuntimeConfig) -> Self {
         Self {
+            // A daemon restart always creates a fresh controller. Exposing a
+            // process-local identifier lets Manager discard state cached for
+            // the previous USB session instead of presenting it as current.
+            instance_id: daemon_instance_id(),
             runtime,
             session: None,
             keyboard: None,
@@ -49,6 +55,12 @@ impl UsbController {
             ApiRequest::Set(path) => self.set(&path).map(|()| ApiResponse::Ok),
             ApiRequest::ProbeImage(path) => Self::probe_image(&path),
             ApiRequest::BootKey(chord) => self.boot_key(&chord).map(|()| ApiResponse::Ok),
+            ApiRequest::BootBatch {
+                interval_ms,
+                chords,
+            } => self
+                .boot_batch(&chords, Duration::from_millis(u64::from(interval_ms)))
+                .map(|()| ApiResponse::Ok),
             ApiRequest::NetStatus => self.net_status(),
             ApiRequest::Ping | ApiRequest::Status => unreachable!("handled above"),
         };
@@ -63,7 +75,16 @@ impl UsbController {
 
     fn status_json(&self) -> String {
         let Some(session) = &self.session else {
-            return r#"{"state":"android","storageLuns":[],"keyboard":false,"serial":false,"uvc":false}"#.into();
+            return serde_json::json!({
+                "instanceId": self.instance_id,
+                "state": "android",
+                "storageLuns": [],
+                "keyboard": false,
+                "serial": false,
+                "uvc": false,
+                "network": crate::usb_sub::NetStatus::disabled(),
+            })
+            .to_string();
         };
         let profile = session.profile();
         let luns = profile
@@ -78,9 +99,11 @@ impl UsbController {
             })
             .collect::<Vec<_>>();
         serde_json::json!({
+            "instanceId": self.instance_id,
             "state": "active", "storageLuns": luns,
             "keyboard": profile.keyboard_enabled, "serial": profile.serial_enabled,
-            "uvc": profile.uvc.is_some(), "udc": session.udc(),
+            "uvc": profile.uvc.is_some(), "network": session.net_status(),
+            "udc": session.udc(),
         })
         .to_string()
     }
@@ -176,6 +199,34 @@ impl UsbController {
             .map_err(internal_error)
     }
 
+    fn boot_batch(
+        &mut self,
+        chords: &[crate::usb_sub::KeyChord],
+        interval: Duration,
+    ) -> Result<(), ApiError> {
+        let session = self
+            .session
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ApiErrorCode::NotStarted, "当前没有活动 USB 会话"))?;
+        if !session.profile().keyboard_enabled {
+            return Err(ApiError::new(
+                ApiErrorCode::BootDisabled,
+                "当前配置未启用 Boot Keyboard",
+            ));
+        }
+        if self.keyboard.is_none() {
+            self.keyboard = Some(session.open_keyboard().map_err(internal_error)?);
+        }
+        let writer = self.keyboard.as_mut().expect("keyboard writer initialized");
+        for (index, chord) in chords.iter().enumerate() {
+            writer.send_chord(chord).map_err(internal_error)?;
+            if !interval.is_zero() && index + 1 < chords.len() {
+                std::thread::sleep(interval);
+            }
+        }
+        Ok(())
+    }
+
     fn net_status(&self) -> Result<ApiResponse, ApiError> {
         let status = self
             .session
@@ -228,6 +279,37 @@ impl UsbController {
     }
 }
 
+fn daemon_instance_id() -> String {
+    let started_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{:x}-{:x}", std::process::id(), started_at)
+}
+
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+
+    #[test]
+    fn status_exposes_a_stable_daemon_instance_and_network_snapshot() {
+        let mut controller = UsbController::new(UsbRuntimeConfig::default());
+        let first = controller.execute(ApiRequest::Status).encode();
+        let second = controller.execute(ApiRequest::Status).encode();
+        assert_eq!(first, second);
+        let payload = first
+            .strip_prefix("OK ")
+            .and_then(|value| value.strip_suffix('\n'))
+            .unwrap();
+        let status: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert!(status["instanceId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        assert_eq!(status["state"], "android");
+        assert_eq!(status["network"]["enabled"], false);
+    }
+}
+
 fn map_start_error(error: UsbError) -> ApiError {
     match error {
         UsbError::RestoreFailed(detail) => ApiError::new(ApiErrorCode::RestoreFailed, detail),
@@ -250,7 +332,6 @@ mod platform {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
-    use std::time::Duration;
 
     use crossbeam_channel::{bounded, select, Sender};
     use log::info;
@@ -275,6 +356,7 @@ mod platform {
                 .write(true)
                 .truncate(false)
                 .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC)
                 .open(path)
                 .map_err(|error| format!("无法打开实例锁 {}：{error}", path.display()))?;
             let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -301,6 +383,7 @@ mod platform {
     }
 
     pub(super) fn run() -> Result<(), String> {
+        close_inherited_descriptors();
         ensure_work_directory()?;
         let _lock = InstanceLock::acquire(Path::new(LOCK_PATH))?;
         recover_before_listen()?;
@@ -357,6 +440,33 @@ mod platform {
         Ok(())
     }
 
+    /// Android root helpers may fork directly from the Flutter process. The
+    /// daemon must not retain its graphics buffers, sockets, or app cache file
+    /// descriptors for its entire lifetime. Standard streams are intentionally
+    /// preserved because deployment redirects them to the daemon log.
+    fn close_inherited_descriptors() {
+        let descriptors = match fs::read_dir("/proc/self/fd") {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+                .filter(|descriptor| *descriptor > libc::STDERR_FILENO)
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                warn!("Unable to enumerate inherited descriptors: {error}");
+                return;
+            }
+        };
+        for descriptor in descriptors {
+            let result = unsafe { libc::close(descriptor) };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EBADF) {
+                    warn!("Unable to close inherited descriptor {descriptor}: {error}");
+                }
+            }
+        }
+    }
+
     pub(super) fn restore() -> Result<(), String> {
         ensure_work_directory()?;
         let _lock = InstanceLock::acquire(Path::new(LOCK_PATH))?;
@@ -370,18 +480,39 @@ mod platform {
         shutdown: Arc<AtomicBool>,
     ) {
         while !shutdown.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let client_tx = command_tx.clone();
-                    let client_shutdown = Arc::clone(&shutdown);
-                    thread::spawn(move || handle_client(stream, client_tx, client_shutdown));
+            let mut descriptor = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // poll blocks without periodic CPU wakeups while still bounding
+            // shutdown latency to 250ms.
+            let ready = unsafe { libc::poll(&mut descriptor, 1, 250) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != ErrorKind::Interrupted {
+                    warn!("Unix listener poll failed: {error}");
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => {
-                    warn!("Unix accept failed: {error}");
-                    thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if descriptor.revents & libc::POLLIN == 0 {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let client_tx = command_tx.clone();
+                        let client_shutdown = Arc::clone(&shutdown);
+                        thread::spawn(move || handle_client(stream, client_tx, client_shutdown));
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => {
+                        warn!("Unix accept failed: {error}");
+                        break;
+                    }
                 }
             }
         }

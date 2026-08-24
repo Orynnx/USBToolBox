@@ -1,8 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:hyperusb_ui/storage/models/virtual_disk.dart';
-import 'package:hyperusb_ui/storage/services/disk_storage_service.dart';
+import 'package:hyperusb_ui/features/disk/models/virtual_disk.dart';
+import 'package:hyperusb_ui/features/disk/services/disk_storage_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {

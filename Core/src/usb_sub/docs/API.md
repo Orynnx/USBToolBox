@@ -31,10 +31,10 @@ ERR <code>
 `PING` 无参数，活着的 Daemon 返回 `OK`。`STATUS` 无参数，返回单行 JSON：
 
 ```text
-OK {"state":"active","storageLuns":[...],"keyboard":false,"serial":false,"uvc":false,"udc":"..."}
+OK {"instanceId":"<daemon-instance>","state":"active","storageLuns":[...],"keyboard":false,"serial":false,"uvc":false,"network":{"enabled":false},"udc":"..."}
 ```
 
-停止状态为 `state:"android"` 且 `storageLuns` 为空。状态由 Core 的实际会话生成，不能由 Socket 文件存在与否推断。
+停止状态为 `state:"android"` 且 `storageLuns` 为空。`instanceId` 在每次 Daemon 启动时变化，Manager 必须据此废弃上一实例的 UI/运行时状态。状态由 Core 的实际会话生成，不能由 Socket 文件存在与否推断。
 
 每条命令以 `\n` 或 `\r\n` 结束，最大 8 KiB。一个连接可以连续执行多条命令。命令名和按键名大小写不敏感，参数使用一个或多个 ASCII 空白分隔。
 

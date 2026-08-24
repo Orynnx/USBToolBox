@@ -1,6 +1,6 @@
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
-import '../config/app_config.dart';
+import '../core/config/app_config.dart';
 
 /// 预设主题色选项
 class ThemePreset {
