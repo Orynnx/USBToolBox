@@ -1,5 +1,4 @@
-[build]
-target = "aarch64-linux-android"
-
-[target.aarch64-linux-android]
-linker = "C:/Users/Sundar/AppData/Local/Android/Sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android35-clang.cmd"
+# 契约：仓库不携带任何机器相关的绝对路径。
+# 默认 target 保持为当前宿主，确保裸 cargo test 不依赖 Android NDK。
+# Android 构建必须显式指定 --target，并由 scripts/package-core.ps1 注入
+# CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER。

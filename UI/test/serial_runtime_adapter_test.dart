@@ -36,7 +36,11 @@ class _Driver implements SerialRuntimeDriver {
   String? endpoint;
 
   @override
-  Future<void> attach({required String mode, required String endpoint}) async {
+  Future<void> attach({
+    required String mode,
+    required String endpoint,
+    required DateTime deadline,
+  }) async {
     this.mode = mode;
     this.endpoint = endpoint;
   }
@@ -46,5 +50,5 @@ class _Driver implements SerialRuntimeDriver {
       const RuntimeStatus();
 
   @override
-  Future<void> stop() async {}
+  Future<void> stop({required DateTime deadline}) async {}
 }

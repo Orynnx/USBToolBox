@@ -170,3 +170,41 @@ class UsbSystemState {
   final UsbOperation? activeOperation;
   final UsbFailure? lastFailure;
 }
+
+/// 契约派生：Ready 必须同时满足
+/// 1. master 开启且 Core 会话活跃；
+/// 2. Applied 的会话令牌与 Observed 的 Core 会话一致（失配即漂移，禁止假绿）；
+/// 3. 每个 Desired 启用的旁路 Runtime 处于 Ready 且绑定当前 token；
+/// 4. Desired 声明的磁盘在 Observed 中真实可见；
+/// 5. 没有尚未被成功操作覆盖的 lastFailure。
+UsbSystemHealth deriveUsbSystemHealth({
+  required DesiredUsbState desired,
+  required bool coreActive,
+  required UsbSessionToken? appliedToken,
+  required UsbSessionToken? observedCoreToken,
+  required ManagerRuntimeState runtimes,
+  required List<String> storageLuns,
+  UsbFailure? lastFailure,
+}) {
+  if (!desired.masterEnabled) return UsbSystemHealth.suspended;
+  final sessionMatches =
+      appliedToken == null ||
+      observedCoreToken == null ||
+      appliedToken == observedCoreToken;
+  if (!coreActive || !sessionMatches) return UsbSystemHealth.degraded;
+  bool sidecarHealthy(RuntimeStatus status, bool required) =>
+      !required ||
+      (status.phase == RuntimePhase.ready &&
+          (status.sessionToken == null ||
+              status.sessionToken == appliedToken));
+  final runtimesHealthy =
+      sidecarHealthy(runtimes.serial, desired.serial.enabled) &&
+      sidecarHealthy(runtimes.ncm, desired.ncm.enabled) &&
+      sidecarHealthy(runtimes.uvc, desired.uvc.enabled);
+  final storageHealthy =
+      desired.storage.enabledDiskIds.isEmpty || storageLuns.isNotEmpty;
+  if (!runtimesHealthy || !storageHealthy || lastFailure != null) {
+    return UsbSystemHealth.degraded;
+  }
+  return UsbSystemHealth.ready;
+}

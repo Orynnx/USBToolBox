@@ -67,18 +67,23 @@ class NcmService implements NcmRuntimeDriver {
     _scriptInstaller.invalidate();
   }
 
-  Future<String?> activeClashTunnel() async {
-    final output = await _root.runRootCommand(
-      "ip -o link show | awk '\$2 ~ /^tun[0-9]+:|^tun[0-9]+@/ && \$0 ~ /UP/ {sub(/[:@].*/, \"\", \$2); print \$2; exit}'",
-    );
+  Future<String?> activeClashTunnel({DateTime? deadline}) async {
+    final output = await _root
+        .runRootCommand(
+          "ip -o link show | awk '\$2 ~ /^tun[0-9]+:|^tun[0-9]+@/ && \$0 ~ /UP/ {sub(/[:@].*/, \"\", \$2); print \$2; exit}'",
+          timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
     final ifname = output.trim();
     return ifname.isEmpty ? null : ifname;
   }
 
-  Future<NcmServiceStatus> status() async {
-    final net = (await _client.getStatusV2()).network;
+  Future<NcmServiceStatus> status({DateTime? deadline}) async {
+    final net = (await _client.getStatusV2().timeout(
+          boundedTimeout(const Duration(seconds: 10), deadline),
+        )).network;
     if (net == null || !net.enabled) return const NcmServiceStatus.disabled();
-    final runtime = await _readRuntimeState();
+    final runtime = await _readRuntimeState(deadline: deadline);
     return NcmServiceStatus(
       enabled: true,
       ifname: runtime['ifname'] ?? net.ifname,
@@ -102,6 +107,7 @@ class NcmService implements NcmRuntimeDriver {
 
   /// Starts Manager-owned IP/DHCP/NAT helpers for the ifname Core actually
   /// observed. No ConfigFS path, template name, or Core apply appears here.
+  /// [deadline] 来自事务，约束本方法发出的每一个 root 调用与等待循环。
   Future<NcmServiceStatus> attachCoreNetwork({
     required String ifname,
     required String deviceMac,
@@ -110,18 +116,23 @@ class NcmService implements NcmRuntimeDriver {
     required NcmIpConfiguration addresses,
     required String owner,
     required String sessionToken,
+    required DateTime deadline,
   }) async {
-    final runtimeInterface = await _resolveInterface(ifname, deviceMac);
+    final runtimeInterface = await _resolveInterface(
+      ifname,
+      deviceMac,
+      deadline: deadline,
+    );
     if (runtimeInterface == null) {
       throw StateError('ncm_interface_unavailable');
     }
     final clashTunnel = mode == NcmEgressMode.clash
-        ? await activeClashTunnel()
+        ? await activeClashTunnel(deadline: deadline)
         : null;
     if (mode == NcmEgressMode.clash && clashTunnel == null) {
       throw StateError('clash_not_running');
     }
-    await _waitForNetd();
+    await _waitForNetd(deadline);
     await _startRuntime(
       runtimeInterface,
       mode,
@@ -130,13 +141,15 @@ class NcmService implements NcmRuntimeDriver {
       clashTunnel: clashTunnel,
       owner: owner,
       sessionToken: sessionToken,
+      deadline: deadline,
     );
-    return status();
+    return status(deadline: deadline);
   }
 
   /// Stops only helpers installed by this Manager. USB Function teardown is
   /// always owned by UsbOrchestrator's Core transaction.
-  Future<void> detachCoreNetwork() => _stopRuntime();
+  Future<void> detachCoreNetwork({required DateTime deadline}) =>
+      _stopRuntime(deadline);
 
   @override
   Future<void> start({
@@ -149,6 +162,7 @@ class NcmService implements NcmRuntimeDriver {
     required bool useClash,
     required String owner,
     required String sessionToken,
+    required DateTime deadline,
   }) async {
     await attachCoreNetwork(
       ifname: ifname,
@@ -162,11 +176,13 @@ class NcmService implements NcmRuntimeDriver {
       ),
       owner: owner,
       sessionToken: sessionToken,
+      deadline: deadline,
     );
   }
 
   @override
-  Future<void> stop() => detachCoreNetwork();
+  Future<void> stop({required DateTime deadline}) =>
+      detachCoreNetwork(deadline: deadline);
 
   @override
   Future<RuntimeStatus> probe(CoreGatewaySnapshotLike snapshot) async {
@@ -177,10 +193,13 @@ class NcmService implements NcmRuntimeDriver {
     );
   }
 
-  Future<Map<String, String>> _readRuntimeState() async {
-    final raw = await _root.runRootCommand(
-      'if [ -r ${shellQuote(_statePath)} ]; then cat ${shellQuote(_statePath)}; fi',
-    );
+  Future<Map<String, String>> _readRuntimeState({DateTime? deadline}) async {
+    final raw = await _root
+        .runRootCommand(
+          'if [ -r ${shellQuote(_statePath)} ]; then cat ${shellQuote(_statePath)}; fi',
+          timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
     final values = <String, String>{};
     for (final line in raw.split('\n')) {
       final divider = line.indexOf('=');
@@ -190,13 +209,17 @@ class NcmService implements NcmRuntimeDriver {
     return values;
   }
 
-  Future<void> _waitForNetd() async {
+  Future<void> _waitForNetd(DateTime deadline) async {
     String? previous;
     var stableSamples = 0;
     for (var attempt = 0; attempt < 8; attempt++) {
-      final rules = await _root.runRootCommand(
-        '(iptables -S 2>/dev/null || iptables-legacy -S 2>/dev/null || true)',
-      );
+      ensureDeadline(deadline);
+      final rules = await _root
+          .runRootCommand(
+            '(iptables -S 2>/dev/null || iptables-legacy -S 2>/dev/null || true)',
+            timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+          )
+          .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
       if (rules == previous) {
         stableSamples++;
         if (stableSamples >= 2) return;
@@ -214,6 +237,7 @@ class NcmService implements NcmRuntimeDriver {
     NcmIpConfiguration? addresses,
     required String hostMac,
     String? clashTunnel,
+    required DateTime deadline,
     String owner = 'legacy-manager',
     String sessionToken = 'legacy',
   }) async {
@@ -226,7 +250,13 @@ class NcmService implements NcmRuntimeDriver {
     // up to two seconds so that transient teardown is not reported as a real
     // subnet conflict.
     for (var attempt = 0; attempt < 5; attempt++) {
-      final routes = await _root.runRootCommand('ip -4 route show');
+      ensureDeadline(deadline);
+      final routes = await _root
+          .runRootCommand(
+            'ip -4 route show',
+            timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+          )
+          .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
       if (!_hasForeignSubnetRoute(routes, subnet, ifname)) break;
       if (attempt == 4) throw StateError('ncm_subnet_conflict');
       await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -243,24 +273,41 @@ class NcmService implements NcmRuntimeDriver {
     final qOwner = shellQuote(owner);
     final qSessionToken = shellQuote(sessionToken);
     final qScript = shellQuote(_runtimeScript);
-    await _scriptInstaller.ensureInstalled();
-    await _root.runRootCommand(
-      '$qScript start --ifname $qIf --phone-ip $qPhoneIp '
-      '--computer-ip $qComputerIp --host-mac $qHostMac --dhcp $qDhcp '
-      '--mode $qMode --tunnel $qTunnel --owner $qOwner --session-token $qSessionToken',
-      timeout: const Duration(seconds: 30),
-    );
+    await _scriptInstaller.ensureInstalled().timeout(
+          boundedTimeout(const Duration(seconds: 15), deadline),
+        );
+    await _root
+        .runRootCommand(
+          '$qScript start --ifname $qIf --phone-ip $qPhoneIp '
+          '--computer-ip $qComputerIp --host-mac $qHostMac --dhcp $qDhcp '
+          '--mode $qMode --tunnel $qTunnel --owner $qOwner --session-token $qSessionToken',
+          timeout: boundedTimeout(const Duration(seconds: 30), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 33), deadline));
   }
 
-  Future<void> _stopRuntime() async {
-    await _scriptInstaller.ensureInstalled();
-    await _root.runRootCommand('${shellQuote(_runtimeScript)} stop');
+  Future<void> _stopRuntime(DateTime deadline) async {
+    await _scriptInstaller.ensureInstalled().timeout(
+          boundedTimeout(const Duration(seconds: 15), deadline),
+        );
+    await _root
+        .runRootCommand(
+          '${shellQuote(_runtimeScript)} stop',
+          timeout: boundedTimeout(const Duration(seconds: 15), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 18), deadline));
   }
 
-  Future<String?> _resolveInterface(String reported, String deviceMac) async {
+  Future<String?> _resolveInterface(
+    String reported,
+    String deviceMac, {
+    required DateTime deadline,
+  }) async {
     final qReported = shellQuote(reported);
     final qDeviceMac = shellQuote(deviceMac.toLowerCase());
-    final output = await _root.runRootCommand('''
+    final output = await _root
+        .runRootCommand(
+          '''
 if ip link show dev $qReported >/dev/null 2>&1; then
   printf %s $qReported
 else
@@ -273,7 +320,10 @@ else
     fi
   done
 fi
-''');
+''',
+          timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
     final ifname = output.trim();
     return ifname.isEmpty ? null : ifname;
   }

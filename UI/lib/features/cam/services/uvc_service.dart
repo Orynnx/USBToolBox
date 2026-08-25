@@ -37,7 +37,7 @@ class UvcStreamStatus {
 }
 
 /// 统一声明 USB 2.0 High-Speed 下保守且通用的 MJPEG 720p30 UVC 模式。
-class UvcService implements UvcRuntimeDriver {
+class UvcService implements UvcRuntimeDriver, UvcRotationController {
   UvcService(ShellPort shell) : _systemWebcam = SystemWebcamGuard(shell);
 
   static const _channel = MethodChannel('org.orynnx.hyperusb/uvc');
@@ -77,6 +77,15 @@ class UvcService implements UvcRuntimeDriver {
     return _status;
   }
 
+  /// 事务快速路径入口：生产者未运行时静默跳过，旋转值会随下次 start 生效。
+  @override
+  Future<void> rotate({required int rotation, required DateTime deadline}) async {
+    if (!_status.running) return;
+    await setRotation(
+      rotation,
+    ).timeout(boundedTimeout(const Duration(seconds: 10), deadline));
+  }
+
   @override
   Future<void> start({
     required String source,
@@ -84,30 +93,44 @@ class UvcService implements UvcRuntimeDriver {
     required int rotation,
     required String socketPath,
     required String sessionToken,
+    required DateTime deadline,
   }) async {
     final selected = UvcSource.values.byName(source);
     if ((selected == UvcSource.back || selected == UvcSource.front) &&
-        !await requestCameraPermission()) {
+        !await requestCameraPermission().timeout(
+          boundedTimeout(const Duration(seconds: 30), deadline),
+        )) {
       throw StateError('camera_permission_denied');
     }
-    if (selected == UvcSource.screen && !await requestScreenCapture()) {
+    if (selected == UvcSource.screen &&
+        !await requestScreenCapture().timeout(
+          boundedTimeout(const Duration(seconds: 30), deadline),
+        )) {
       throw StateError('screen_capture_permission_denied');
     }
     if (selected == UvcSource.file && (fileUri == null || fileUri.isEmpty)) {
       throw StateError('video_file_required');
     }
     _listenNativeState();
-    await _systemWebcam.acquire();
     try {
-      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('start', {
-        'source': selected.name,
-        'videoUri': ?fileUri,
-        'socketPath': socketPath,
-        'sessionToken': sessionToken,
-      });
+      await _systemWebcam.acquire().timeout(
+        boundedTimeout(const Duration(seconds: 10), deadline),
+      );
+      final raw = await _channel
+          .invokeMethod<Map<Object?, Object?>>('start', {
+            'source': selected.name,
+            'videoUri': ?fileUri,
+            'socketPath': socketPath,
+            'sessionToken': sessionToken,
+          })
+          .timeout(boundedTimeout(const Duration(seconds: 20), deadline));
       if (raw == null) throw StateError('uvc_producer_did_not_start');
       _publish(UvcStreamStatus.fromMap(raw));
-      if (rotation != 0) await setRotation(rotation);
+      if (rotation != 0) {
+        await setRotation(rotation).timeout(
+          boundedTimeout(const Duration(seconds: 10), deadline),
+        );
+      }
     } catch (_) {
       await _systemWebcam.release();
       rethrow;
@@ -115,9 +138,11 @@ class UvcService implements UvcRuntimeDriver {
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop({required DateTime deadline}) async {
     try {
-      await _channel.invokeMethod<void>('stop');
+      await _channel
+          .invokeMethod<void>('stop')
+          .timeout(boundedTimeout(const Duration(seconds: 10), deadline));
     } finally {
       await _systemWebcam.release();
       _publish(const UvcStreamStatus.stopped());

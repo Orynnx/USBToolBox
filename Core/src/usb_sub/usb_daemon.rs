@@ -488,6 +488,26 @@ fn daemon_instance_id() -> String {
 #[cfg(test)]
 mod controller_tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn envelope(id: &str, revision: u64, reconcile: bool) -> V2ApplyEnvelope {
+        V2ApplyEnvelope {
+            id: id.into(),
+            reconcile,
+            manager_instance_id: "manager-test".into(),
+            request_id: format!("req-{id}"),
+            revision,
+            config_path: PathBuf::from("/data/adb/usb_sub/requests/x.json"),
+        }
+    }
+
+    fn error_code(response: &ApiResponse) -> String {
+        let ApiResponse::RawJson(json) = response;
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["error"]["code"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
 
     #[test]
     fn status_exposes_a_stable_daemon_instance_and_network_snapshot() {
@@ -505,6 +525,67 @@ mod controller_tests {
             serde_json::from_str(&controller.status_json()).unwrap();
         assert_eq!(status["instanceId"], second_status["instanceId"]);
         assert!(second_status["observedAt"].as_u64() >= status["observedAt"].as_u64());
+    }
+
+    #[test]
+    fn replay_returns_cached_response_for_identical_request_id() {
+        let mut controller = UsbController::new(UsbRuntimeConfig::default());
+        let envelope = envelope("a", 5, false);
+        let cached = ApiResponse::RawJson(
+            r#"{"v":2,"id":"a","ok":true,"result":{"state":"active"}}"#.into(),
+        );
+        controller
+            .v2_recent_requests
+            .push_back((envelope.clone(), cached.clone()));
+
+        // 契约：requestId 命中且载荷一致时必须原样返回缓存，绝不重复执行
+        // USB 生命周期转换——即使 revision 校验本应拒绝。
+        assert_eq!(controller.v2_apply(envelope), cached);
+    }
+
+    #[test]
+    fn conflicting_payload_with_same_request_id_is_rejected() {
+        let mut controller = UsbController::new(UsbRuntimeConfig::default());
+        let original = envelope("b", 5, false);
+        controller
+            .v2_recent_requests
+            .push_back((original.clone(), ApiResponse::RawJson("{}".into())));
+
+        // 同 requestId 但内容不同（此处 revision 不同）：拒绝并要求新请求。
+        assert_eq!(
+            error_code(&controller.v2_apply(envelope("b", 6, false))),
+            "request_conflict"
+        );
+    }
+
+    #[test]
+    fn stale_and_equal_non_reconcile_revisions_are_rejected_before_config_validation() {
+        let mut controller = UsbController::new(UsbRuntimeConfig::default());
+        controller.v2_manager_revision = Some(("manager-test".into(), 7));
+
+        // 宿主机上 /data/adb/usb_sub 不存在；若错误码不是 stale_revision，
+        // 说明请求越过了 revision 门先做了配置校验。
+        assert_eq!(
+            error_code(&controller.v2_apply(envelope("c", 6, false))),
+            "stale_revision"
+        );
+        assert_eq!(
+            error_code(&controller.v2_apply(envelope("d", 7, false))),
+            "stale_revision"
+        );
+    }
+
+    #[test]
+    fn equal_revision_reconcile_passes_the_revision_gate() {
+        let mut controller = UsbController::new(UsbRuntimeConfig::default());
+        controller.v2_manager_revision = Some(("manager-test".into(), 7));
+
+        // 同 revision 仅允许 reconcile 通过门禁；随后在配置校验处失败，
+        // 错误必须是 config_not_found 而非 stale_revision。
+        assert_eq!(
+            error_code(&controller.v2_apply(envelope("e", 7, true))),
+            "config_not_found"
+        );
     }
 }
 
@@ -1187,7 +1268,6 @@ mod platform {
             }
         }
 
-        #[test]
         #[test]
         fn recovery_selection_prefers_canonical_and_marks_legacy_stale() {
             let root = std::env::temp_dir().join(format!(

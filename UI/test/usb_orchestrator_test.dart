@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hyperusb_ui/core/usb/application/manager_runtime_coordinator.dart';
 import 'package:hyperusb_ui/core/usb/application/ports/core_gateway.dart';
 import 'package:hyperusb_ui/core/usb/application/ports/desired_state_repository.dart';
 import 'package:hyperusb_ui/core/usb/application/usb_apply_planner.dart';
@@ -7,6 +8,7 @@ import 'package:hyperusb_ui/core/usb/application/usb_orchestrator.dart';
 import 'package:hyperusb_ui/core/usb/domain/usb_desired_state.dart';
 import 'package:hyperusb_ui/core/usb/domain/usb_feature_config.dart';
 import 'package:hyperusb_ui/core/usb/domain/usb_intent.dart';
+import 'package:hyperusb_ui/core/usb/domain/usb_session_token.dart';
 import 'package:hyperusb_ui/core/usb/domain/usb_system_state.dart';
 import 'package:hyperusb_ui/core/usb/domain/virtual_disk.dart';
 
@@ -156,6 +158,103 @@ void main() {
       expect(state.desired.ncm.phoneIp, '192.168.42.130');
     },
   );
+
+  test(
+    'runtime start failure rolls back Core and restarts previous runtimes',
+    () async {
+      final repository = _Repository(
+        DesiredUsbState.initial(managerInstanceId: 'manager-test'),
+      );
+      // generation 2（新目标）启动必败，generation 1（旧目标）恢复成功。
+      final coordinator = _HealCoordinator(failGeneration: 2);
+      final core = _TwoGenerationCore();
+      final orchestrator = UsbOrchestrator(
+        repository: repository,
+        loadDisks: () async => const [],
+        coreGateway: core,
+        runtimeCoordinator: coordinator,
+      );
+      await orchestrator.initialize();
+
+      final state = await orchestrator.dispatch(const SetKeyboardEnabled(true));
+
+      // Desired 保留新意图，但 Applied/健康必须反映回滚后的旧目标。
+      expect(state.desired.keyboard.enabled, isTrue);
+      expect(state.applied?.target.keyboardEnabled, isFalse);
+      expect(state.applied?.sessionToken.generation, 1);
+      expect(coordinator.startedTokens.map((token) => token.generation), [1]);
+      expect(state.runtimes.ncm.phase, RuntimePhase.ready);
+      expect(state.runtimes.serial.phase, RuntimePhase.ready);
+      expect(state.health, UsbSystemHealth.degraded);
+      expect(state.lastFailure, isNotNull);
+    },
+  );
+}
+
+class _HealCoordinator extends ManagerRuntimeCoordinator {
+  _HealCoordinator({required this.failGeneration}) : super(const []);
+
+  final int failGeneration;
+  final startedTokens = <UsbSessionToken>[];
+
+  @override
+  Future<ManagerRuntimeState> startRequired({
+    required UsbSessionToken token,
+    required CoreEndpointSnapshot endpoints,
+    required DesiredUsbState desired,
+    required DateTime deadline,
+  }) async {
+    if (token.generation == failGeneration) {
+      throw StateError('sidecar start failed for generation $failGeneration');
+    }
+    startedTokens.add(token);
+    return const ManagerRuntimeState(
+      uvc: RuntimeStatus(phase: RuntimePhase.ready),
+      ncm: RuntimeStatus(phase: RuntimePhase.ready),
+      serial: RuntimeStatus(phase: RuntimePhase.ready),
+    );
+  }
+}
+
+class _TwoGenerationCore implements CoreGateway {
+  int applyCalls = 0;
+
+  @override
+  Future<CoreGatewaySnapshot> apply(
+    DesiredUsbState desired,
+    List<VirtualDisk> disks, {
+    required DateTime deadline,
+  }) async {
+    applyCalls++;
+    return CoreGatewaySnapshot(
+      connected: true,
+      active: true,
+      keyboard: desired.keyboard.enabled,
+      storageLuns: const [],
+      serial: false,
+      ncm: false,
+      uvc: false,
+      instanceId: 'core-test',
+      // 第一次调用应用新目标（generation 2），第二次是回滚（generation 1）。
+      generation: applyCalls == 1 ? 2 : 1,
+      endpoints: const CoreEndpointSnapshot(
+        serialEndpoint: '/dev/ttyGS0',
+      ),
+    );
+  }
+
+  @override
+  Future<CoreGatewaySnapshot> reconcile(
+    DesiredUsbState desired,
+    List<VirtualDisk> disks, {
+    required DateTime deadline,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<CoreGatewaySnapshot> restoreAndroidUsb(
+    DesiredUsbState desired, {
+    required DateTime deadline,
+  }) => throw UnimplementedError();
 }
 
 class _Repository implements DesiredStateRepository {

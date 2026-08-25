@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'core/daemon/bootstrap_service.dart';
 import 'core/app/app_dependencies.dart';
 import 'core/app/app_services_scope.dart';
-import 'core/usb/domain/usb_intent.dart';
 import 'core/usb/application/usb_orchestrator.dart';
 import 'features/home/main_screen.dart';
 import 'features/home/splash_screen.dart';
@@ -79,6 +76,10 @@ class HyperUsbApp extends StatelessWidget {
 }
 
 /// 根导航壳组件，支持底部导航切换动画以及左右滑动手势拖动切换页面
+///
+/// 契约：导航与生命周期事件不再触发 Reconcile。会话漂移（Core 重启或
+/// generation 递增）由 UsbHealthMonitor 检测并按需修复，翻页不得成为
+/// 数据面抖动的来源。
 class AppShell extends StatefulWidget {
   const AppShell({super.key, this.bootstrapResult, this.usb});
 
@@ -89,7 +90,7 @@ class AppShell extends StatefulWidget {
   State<AppShell> createState() => _AppShellState();
 }
 
-class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
+class _AppShellState extends State<AppShell> {
   int _currentIndex = 0;
   late final PageController _pageController;
 
@@ -98,35 +99,17 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _pageController = PageController(initialPage: _currentIndex);
     _pages = [
       MainScreen(initialBootstrap: widget.bootstrapResult, usb: widget.usb),
       const SettingsScreen(),
     ];
-    final usb = widget.usb;
-    if (usb != null) {
-      unawaited(usb.dispatch(const ReconcileUsb()));
-    }
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     _pageController.dispose();
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      final usb = widget.usb;
-      if (usb != null) {
-        unawaited(usb.dispatch(const ReconcileUsb()));
-      }
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached) {}
   }
 
   void _onDestinationSelected(int index) {
@@ -143,7 +126,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           curve: Curves.easeInOutCubic,
         );
       }
-      _reconcileUsb();
     }
   }
 
@@ -158,7 +140,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
           setState(() {
             _currentIndex = index;
           });
-          _reconcileUsb();
         },
         children: _pages,
       ),
@@ -179,12 +160,5 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ],
       ),
     );
-  }
-
-  void _reconcileUsb() {
-    final usb = widget.usb;
-    if (usb != null) {
-      unawaited(usb.dispatch(const ReconcileUsb()));
-    }
   }
 }

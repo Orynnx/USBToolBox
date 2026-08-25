@@ -58,11 +58,12 @@ class _Driver implements NcmRuntimeDriver {
     required bool useClash,
     required String owner,
     required String sessionToken,
+    required DateTime deadline,
   }) async {
     this.ifname = ifname;
     this.sessionToken = sessionToken;
   }
 
   @override
-  Future<void> stop() async {}
+  Future<void> stop({required DateTime deadline}) async {}
 }

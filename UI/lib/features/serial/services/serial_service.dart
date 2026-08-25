@@ -83,23 +83,35 @@ class SerialService implements SerialRuntimeDriver {
   /// Attaches Manager's data-plane worker to the endpoint reported by Core.
   /// Configuration mutation is intentionally absent: callers must have
   /// completed an UsbOrchestrator transaction before reaching this method.
+  /// [deadline] 来自事务，约束端点打开与 PTY worker 的启动时长。
   Future<void> attachCoreEndpoint({
     required SerialMode mode,
     required String? endpoint,
+    required DateTime deadline,
   }) async {
     if (mode == SerialMode.off || endpoint == null) {
-      await resetAfterCoreRestart();
+      await resetAfterCoreRestart().timeout(
+        boundedTimeout(const Duration(seconds: 15), deadline),
+      );
       return;
     }
     if (_endpoint.isOpen && _endpoint.endpoint != endpoint) {
-      await _stopShell();
-      await _endpoint.close();
+      await _stopShell().timeout(
+        boundedTimeout(const Duration(seconds: 10), deadline),
+      );
+      await _endpoint
+          .close()
+          .timeout(boundedTimeout(const Duration(seconds: 10), deadline));
     }
-    await _endpoint.open(resolvedEndpoint: endpoint);
+    await _endpoint
+        .open(resolvedEndpoint: endpoint)
+        .timeout(boundedTimeout(const Duration(seconds: 20), deadline));
     if (mode == SerialMode.shell) {
-      await _startShell();
+      await _startShell(deadline);
     } else {
-      await _stopShell();
+      await _stopShell().timeout(
+        boundedTimeout(const Duration(seconds: 10), deadline),
+      );
     }
     _setStatus(
       SerialServiceStatus(
@@ -111,14 +123,21 @@ class SerialService implements SerialRuntimeDriver {
   }
 
   @override
-  Future<void> attach({required String mode, required String endpoint}) =>
-      attachCoreEndpoint(
-        mode: SerialMode.values.byName(mode),
-        endpoint: endpoint,
-      );
+  Future<void> attach({
+    required String mode,
+    required String endpoint,
+    required DateTime deadline,
+  }) => attachCoreEndpoint(
+    mode: SerialMode.values.byName(mode),
+    endpoint: endpoint,
+    deadline: deadline,
+  );
 
   @override
-  Future<void> stop() => resetAfterCoreRestart();
+  Future<void> stop({required DateTime deadline}) =>
+      resetAfterCoreRestart().timeout(
+        boundedTimeout(const Duration(seconds: 15), deadline),
+      );
 
   @override
   Future<RuntimeStatus> probe(CoreGatewaySnapshotLike snapshot) async {
@@ -154,20 +173,26 @@ class SerialService implements SerialRuntimeDriver {
     }
   }
 
-  Future<void> _startShell() async {
+  Future<void> _startShell(DateTime deadline) async {
     if (_shell != null) return;
     // `sh -i` connected to Process pipes has no controlling terminal, which
     // breaks job control. KernelSU's BusyBox `script` allocates a PTY and
     // forwards its input/output through this process instead.
-    final busybox = (await _root.runRootCommand(
-      'command -v busybox || true',
-    )).trim();
-    if (busybox.isEmpty) {
+    final busybox = await _root
+        .runRootCommand(
+          'command -v busybox || true',
+          timeout: boundedTimeout(const Duration(seconds: 10), deadline),
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 12), deadline));
+    final resolved = busybox.trim();
+    if (resolved.isEmpty) {
       throw StateError('A BusyBox script PTY helper is unavailable');
     }
-    final shell = await _root.startRootProcess(
-      'exec ${shellQuote(busybox)} script -q -c ${shellQuote('exec /system/bin/sh -i')} /dev/null',
-    );
+    final shell = await _root
+        .startRootProcess(
+          'exec ${shellQuote(resolved)} script -q -c ${shellQuote('exec /system/bin/sh -i')} /dev/null',
+        )
+        .timeout(boundedTimeout(const Duration(seconds: 10), deadline));
     _shell = shell;
     shell.stdout.listen((bytes) async {
       try {

@@ -48,11 +48,13 @@ class UsbApplyPlanner {
           previous.ncm.computerIp != target.ncm.computerIp ||
           previous.ncm.dhcpEnabled != target.ncm.dhcpEnabled ||
           previous.ncm.egressMode != target.ncm.egressMode,
+      // 旋转只改变 Producer 的像素变换；单独的旋转变化走快速路径，
+      // 不得触发停止/重启生产者或任何 USB 生命周期边界。
       uvcRuntimeChanged:
           uvcFunctionChanged ||
           previous.uvc.source != target.uvc.source ||
-          previous.uvc.fileUri != target.uvc.fileUri ||
-          previous.uvc.rotation != target.uvc.rotation,
+          previous.uvc.fileUri != target.uvc.fileUri,
+      uvcRotationChanged: previous.uvc.rotation != target.uvc.rotation,
     );
   }
 
@@ -67,6 +69,7 @@ class UsbApplyPlan {
     required this.serialModeChanged,
     required this.ncmRuntimeChanged,
     required this.uvcRuntimeChanged,
+    required this.uvcRotationChanged,
   });
 
   final bool coreApplyRequired;
@@ -74,4 +77,5 @@ class UsbApplyPlan {
   final bool serialModeChanged;
   final bool ncmRuntimeChanged;
   final bool uvcRuntimeChanged;
+  final bool uvcRotationChanged;
 }

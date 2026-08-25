@@ -2,6 +2,7 @@ import 'dart:developer' as developer;
 
 import '../domain/usb_intent.dart';
 import '../domain/usb_operation.dart';
+import '../domain/usb_session_token.dart';
 import '../domain/usb_system_state.dart';
 import '../domain/virtual_disk.dart';
 import 'ports/core_gateway.dart';
@@ -79,6 +80,7 @@ class UsbOrchestrator {
         runtimes: _runtimeCoordinator,
         read: () => _requireStore.current,
         publish: _publishHealth,
+        onSessionDrift: () => dispatch(const ReconcileUsb()),
       )..start();
     }
   }
@@ -121,6 +123,7 @@ class UsbOrchestrator {
       operation: operation,
       previousApplied: previousState.applied,
       previousRuntimes: previousState.runtimes,
+      previousObserved: previousState.observed,
       reconcileOnly: reconcileOnly,
     );
     store.publish(result);
@@ -150,10 +153,21 @@ class UsbOrchestrator {
       return;
     }
     final current = store.current;
-    final runtimeFailed = [runtimes.uvc, runtimes.ncm, runtimes.serial].any(
-      (status) =>
-          status.phase == RuntimePhase.failed ||
-          status.phase == RuntimePhase.degraded,
+    final appliedToken = current.applied?.sessionToken;
+    final coreToken = snapshot.instanceId == null
+        ? null
+        : UsbSessionToken(
+            coreInstanceId: snapshot.instanceId!,
+            generation: snapshot.generation ?? 0,
+          );
+    final health = deriveUsbSystemHealth(
+      desired: current.desired,
+      coreActive: snapshot.active,
+      appliedToken: appliedToken,
+      observedCoreToken: coreToken,
+      runtimes: runtimes,
+      storageLuns: snapshot.storageLuns,
+      lastFailure: current.lastFailure,
     );
     store.publish(
       UsbSystemState(
@@ -161,11 +175,7 @@ class UsbOrchestrator {
         applied: current.applied,
         observed: snapshot.toObserved(),
         runtimes: runtimes,
-        health: current.desired.masterEnabled
-            ? (snapshot.active && !runtimeFailed
-                  ? UsbSystemHealth.ready
-                  : UsbSystemHealth.degraded)
-            : UsbSystemHealth.suspended,
+        health: health,
         mutationPhase: UsbMutationPhase.idle,
         lastFailure: current.lastFailure,
       ),

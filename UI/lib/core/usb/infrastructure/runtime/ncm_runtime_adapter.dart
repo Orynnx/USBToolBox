@@ -20,7 +20,7 @@ class NcmRuntimeAdapter implements RuntimeAdapter {
   Future<void> stopInvalidated({
     UsbSessionToken? oldToken,
     required DateTime deadline,
-  }) => _driver.stop();
+  }) => _driver.stop(deadline: deadline);
 
   @override
   Future<RuntimeStatus> startRequired({
@@ -47,6 +47,7 @@ class NcmRuntimeAdapter implements RuntimeAdapter {
       useClash: config.egressMode.name == 'clash',
       owner: desired.managerInstanceId,
       sessionToken: '${token.coreInstanceId}:${token.generation}',
+      deadline: deadline,
     );
     return RuntimeStatus(phase: RuntimePhase.ready, sessionToken: token);
   }

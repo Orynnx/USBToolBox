@@ -31,7 +31,7 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
+class _MainScreenState extends State<MainScreen> {
   StreamSubscription<UsbSystemState>? _usbSubscription;
 
   UsbSystemState? _systemState;
@@ -71,7 +71,6 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     final usb = widget.usb;
     if (usb != null) {
       _applyUsbState(usb.current);
@@ -82,7 +81,6 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     _usbSubscription?.cancel();
     super.dispose();
   }
@@ -90,18 +88,6 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   void _applyUsbState(UsbSystemState state) {
     if (!mounted) return;
     setState(() => _systemState = state);
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _refreshStatus();
-    }
-  }
-
-  Future<void> _refreshStatus() async {
-    final usb = widget.usb;
-    if (usb != null) await usb.dispatch(const ReconcileUsb());
   }
 
   Future<void> _toggleMaster() async {
@@ -130,12 +116,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     }
   }
 
-  /// 页面导航辅助方法，推入指定的子设备详情配置页面并在返回时刷新真实状态
+  /// 页面导航辅助方法，推入指定的子设备详情配置页面。
+  /// 契约：返回页面不再触发 Reconcile，状态由健康监控持续刷新。
   Future<void> _open(Widget page) async {
     await Navigator.of(context).push(AppPageRoute(builder: (_) => page));
-    if (mounted) {
-      await _refreshStatus();
-    }
   }
 
   T? _dependency<T>(T Function(AppDependencies dependencies) select) {

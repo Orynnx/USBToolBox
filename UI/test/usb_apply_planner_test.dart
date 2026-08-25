@@ -35,6 +35,38 @@ void main() {
     expect(plan.ncmRuntimeChanged, isTrue);
   });
 
+  test('UVC rotation-only change takes the fast path', () {
+    final previous = DesiredUsbState.initial(
+      managerInstanceId: 'manager-test',
+    ).copyWith(uvc: const UvcDesiredConfig(enabled: true));
+    final target = previous.copyWith(
+      uvc: previous.uvc.copyWith(rotation: 90),
+    );
+
+    final plan = planner.plan(previous: previous, target: target);
+
+    expect(plan.coreApplyRequired, isFalse);
+    expect(plan.uvcRuntimeChanged, isFalse);
+    expect(plan.uvcRotationChanged, isTrue);
+  });
+
+  test('UVC source change still restarts the runtime', () {
+    final previous = DesiredUsbState.initial(
+      managerInstanceId: 'manager-test',
+    ).copyWith(
+      uvc: const UvcDesiredConfig(enabled: true, rotation: 90),
+    );
+    final target = previous.copyWith(
+      uvc: previous.uvc.copyWith(source: UvcSource.front),
+    );
+
+    final plan = planner.plan(previous: previous, target: target);
+
+    expect(plan.coreApplyRequired, isFalse);
+    expect(plan.uvcRuntimeChanged, isTrue);
+    expect(plan.uvcRotationChanged, isFalse);
+  });
+
   test('disk changes invalidate all endpoint lifetimes', () {
     final previous = DesiredUsbState.initial(managerInstanceId: 'manager-test');
     final target = previous.copyWith(

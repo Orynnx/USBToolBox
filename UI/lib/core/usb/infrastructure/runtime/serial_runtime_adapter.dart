@@ -20,7 +20,7 @@ class SerialRuntimeAdapter implements RuntimeAdapter {
   Future<void> stopInvalidated({
     UsbSessionToken? oldToken,
     required DateTime deadline,
-  }) => _driver.stop();
+  }) => _driver.stop(deadline: deadline);
 
   @override
   Future<RuntimeStatus> startRequired({
@@ -37,7 +37,7 @@ class SerialRuntimeAdapter implements RuntimeAdapter {
     if (endpoint == null) {
       throw StateError('serial_runtime_missing_core_endpoint');
     }
-    await _driver.attach(mode: mode.name, endpoint: endpoint);
+    await _driver.attach(mode: mode.name, endpoint: endpoint, deadline: deadline);
     return RuntimeStatus(phase: RuntimePhase.ready, sessionToken: token);
   }
 }

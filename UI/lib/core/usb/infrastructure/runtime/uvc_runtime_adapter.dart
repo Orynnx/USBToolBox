@@ -3,7 +3,7 @@ import '../../domain/usb_desired_state.dart';
 import '../../domain/usb_session_token.dart';
 import '../../domain/usb_system_state.dart';
 
-class UvcRuntimeAdapter implements RuntimeAdapter {
+class UvcRuntimeAdapter implements RuntimeAdapter, UvcRotationController {
   UvcRuntimeAdapter(this._driver);
   final UvcRuntimeDriver _driver;
 
@@ -16,7 +16,17 @@ class UvcRuntimeAdapter implements RuntimeAdapter {
   Future<void> stopInvalidated({
     UsbSessionToken? oldToken,
     required DateTime deadline,
-  }) => _driver.stop();
+  }) => _driver.stop(deadline: deadline);
+
+  @override
+  Future<void> rotate({required int rotation, required DateTime deadline}) async {
+    final controller = _driver;
+    if (controller is! UvcRotationController) return;
+    await (controller as UvcRotationController).rotate(
+      rotation: rotation,
+      deadline: deadline,
+    );
+  }
 
   @override
   Future<RuntimeStatus> startRequired({
@@ -37,6 +47,7 @@ class UvcRuntimeAdapter implements RuntimeAdapter {
       rotation: config.rotation,
       socketPath: socketPath,
       sessionToken: '${token.coreInstanceId}:${token.generation}',
+      deadline: deadline,
     );
     return RuntimeStatus(phase: RuntimePhase.ready, sessionToken: token);
   }
